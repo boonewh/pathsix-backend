@@ -39,19 +39,25 @@ def my_projects_filter(principal: Principal):
     user's own Clients or Leads page (assigned to them, or unassigned and
     entered by them); and unassigned projects with no parent they entered.
     Callers also apply project_access_filter."""
+    return projects_owned_by_filter(principal.tenant_id, principal.user_id)
+
+
+def projects_owned_by_filter(tenant_id: int, user_id: int):
+    """Live projects that are on one user's own Projects page (see
+    my_projects_filter). Reports use it to attribute pipeline to a rep."""
     from app.models import Project, Client, Lead
 
     def mine(model):
         return or_(
-            model.assigned_to == principal.user_id,
-            and_(model.assigned_to.is_(None), model.created_by == principal.user_id),
+            model.assigned_to == user_id,
+            and_(model.assigned_to.is_(None), model.created_by == user_id),
         )
 
     return and_(
-        Project.tenant_id == principal.tenant_id,
+        Project.tenant_id == tenant_id,
         Project.deleted_at.is_(None),
         or_(
-            Project.assigned_to == principal.user_id,
+            Project.assigned_to == user_id,
             and_(
                 Project.assigned_to.is_(None),
                 or_(
@@ -60,7 +66,7 @@ def my_projects_filter(principal: Principal):
                     and_(
                         Project.client_id.is_(None),
                         Project.lead_id.is_(None),
-                        Project.created_by == principal.user_id,
+                        Project.created_by == user_id,
                     ),
                 ),
             ),

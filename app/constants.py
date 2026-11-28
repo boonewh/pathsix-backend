@@ -46,7 +46,7 @@ PHONE_LABELS = ["work", "mobile", "home", "fax", "other"]
 FOLLOW_UP_STATUS_OPTIONS = ["pending", "contacted", "completed", "rescheduled"]
 
 # Project statuses
-PROJECT_STATUS_OPTIONS = ["pending", "won", "lost"]
+PROJECT_STATUS_OPTIONS = ["active", "pending", "completed", "cancelled", "lost"]  # matches the web form
 
 # Account statuses
 ACCOUNT_STATUS_OPTIONS = ["active", "inactive", "closed"]
