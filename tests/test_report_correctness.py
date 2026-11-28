@@ -293,3 +293,106 @@ def test_pipeline_rep_filter_covers_leads_and_the_reps_projects(clean):
         assert pipeline["projects"][0]["count"] == 2 and pipeline["projects"][0]["total_value"] == 30
         foreign = service(db).sales_pipeline(user_filter=2)  # a user in another company
         assert foreign["leads"] == [] and foreign["projects"] == []
+
+
+# ---- round 2: Codex review findings ------------------------------------------------
+
+def test_conversion_is_dated_by_the_client_not_the_won_stage(clean):
+    _, factory = clean
+    with factory() as db:
+        db.add_all([
+            Lead(id=10, tenant_id=1, created_by=1, name="Won in May, converted in June", lead_status="won",
+                 created_at=datetime(2026, 4, 1), converted_on=datetime(2026, 5, 20)),
+            Lead(id=11, tenant_id=1, created_by=1, name="Foreign client points here", lead_status="open",
+                 created_at=datetime(2026, 4, 1)),
+        ])
+        db.flush()
+        db.add(Client(id=10, tenant_id=1, created_by=1, name="June client", source_lead_id=10,
+                      converted_on=datetime(2026, 6, 10), created_at=datetime(2026, 6, 10)))
+        db.add(Client(id=11, tenant_id=2, created_by=2, name="FOREIGN client", source_lead_id=11))
+        db.commit()
+        reports = service(db)
+        june = reports.converted_leads_report("2026-06-01", "2026-06-30")["converted_leads"]
+        assert [r["lead_id"] for r in june] == [10]
+        assert reports.converted_leads_report("2026-05-01", "2026-05-31")["total"] == 0
+        assert reports.converted_leads_report()["converted_leads"][0]["days_in_pipeline"] == 70
+        overall = reports.conversion_rate_report()["overall"]
+        # The other company's client does not convert lead 11.
+        assert (overall["total_leads"], overall["converted_leads"]) == (2, 1)
+        assert "FOREIGN" not in json.dumps(reports.converted_leads_report())
+
+
+def test_mrr_is_a_snapshot_on_the_range_end_day(clean):
+    _, factory = clean
+    future = datetime.utcnow() + timedelta(days=30)
+    with factory() as db:
+        db.add(Client(id=10, tenant_id=1, created_by=1, name="Trashed", deleted_at=datetime.utcnow()))
+        rows = (
+            ("Running", 100, "active", datetime(2026, 1, 1), None, 1),
+            ("Cancelled in July", 30, "cancelled", datetime(2026, 1, 1), datetime(2026, 7, 15), 1),
+            ("Starts in August", 7, "active", datetime(2026, 8, 1), None, 1),
+            ("Starts next month", 5, "active", future, None, 1),
+            ("Paused", 11, "paused", datetime(2026, 1, 1), None, 1),
+            ("Trashed client", 13, "active", datetime(2026, 6, 5), None, 10),
+        )
+        for name, price, status, start, cancelled, client in rows:
+            db.add(Subscription(tenant_id=1, client_id=client, created_by=1, plan_name=name, price=price,
+                                billing_cycle="monthly", status=status, start_date=start, cancelled_at=cancelled))
+        db.commit()
+        june = service(db).subscription_income_report("2026-06-01", "2026-06-30")
+        assert june["as_of"] == "2026-06-30"
+        assert june["mrr"] == 130  # running, plus the one cancelled after June
+        assert june["new_in_period"] == {"count": 1, "mrr": 13}  # history keeps the trashed client's start
+        now = service(db).subscription_income_report()
+        assert now["mrr"] == 107  # running + August start; not the future start, cancelled or paused
+        assert now["as_of"] == today_start("UTC").date().isoformat()
+        assert service(db).subscription_income_report(end_date="2999-01-01")["as_of"] == now["as_of"]
+
+
+def test_sales_activity_compares_legacy_interactions_by_wall_clock(clean):
+    _, factory = clean
+    with factory() as db:
+        # Logged at 00:30 on June 30 in the user's own time; no audit row exists.
+        db.add(Interaction(tenant_id=1, client_id=1, summary="Early call", contact_date=datetime(2026, 6, 30, 0, 30)))
+        db.commit()
+        chicago = build_report(db, 1, "2026-06-30", "2026-06-30", zone=ZoneInfo(CHICAGO))
+        assert chicago["total"] == 1
+        assert chicago["events"][0]["occurred_at"] == "2026-06-30T00:30:00"
+        assert build_report(db, 1, "2026-06-29", "2026-06-29", zone=ZoneInfo(CHICAGO))["total"] == 0
+
+
+def test_rep_filter_ignores_rows_carrying_a_foreign_user_id(clean):
+    _, factory = clean
+    with factory() as db:
+        db.add_all([
+            Lead(id=10, tenant_id=1, created_by=1, assigned_to=2, name="Malformed lead", lead_status="open"),
+            Project(id=10, tenant_id=1, created_by=1, assigned_to=2, client_id=1,
+                    project_name="Malformed project", project_status="active", project_worth=5),
+            Interaction(tenant_id=1, client_id=1, summary="Upcoming",
+                        follow_up=today_start("UTC") + timedelta(days=1)),
+        ])
+        db.query(Client).filter(Client.id == 1).update({"assigned_to": 2})
+        db.commit()
+        reports = service(db)
+        pipeline = reports.sales_pipeline(user_filter=2)
+        assert pipeline["leads"] == [] and pipeline["projects"] == []
+        assert reports.upcoming_tasks_report(user_filter=2)["upcoming_tasks"] == []
+        assert len(reports.upcoming_tasks_report()["upcoming_tasks"]) == 1
+
+
+def test_forecast_skips_trashed_projects_and_projects_under_a_trashed_lead(clean):
+    _, factory = clean
+    now = datetime.utcnow()
+    with factory() as db:
+        db.add(Lead(id=10, tenant_id=1, created_by=1, name="Trashed lead", deleted_at=now))
+        db.flush()
+        db.add_all([
+            Project(id=10, tenant_id=1, created_by=1, lead_id=10, project_name="Under trashed lead",
+                    project_status="active", project_worth=1000),
+            Project(id=11, tenant_id=1, created_by=1, client_id=1, project_name="Trashed project",
+                    project_status="active", project_worth=1000, deleted_at=now),
+            Project(id=12, tenant_id=1, created_by=1, client_id=1, project_name="Live",
+                    project_status="active", project_worth=100),
+        ])
+        db.commit()
+        assert service(db).revenue_forecast_report()["total_weighted_forecast"] == 30

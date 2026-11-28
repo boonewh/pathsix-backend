@@ -114,8 +114,8 @@ class ClientService(TenantService):
             project.lead_id, project.client_id = None, client_id
         for contact in self._query(Contact).filter(Contact.tenant_id == tenant, Contact.lead_id == lead.id):
             contact.lead_id, contact.client_id = None, client_id
-        # The conversion report counts leads whose status is exactly 'won' with a
-        # converted_on (reports.py).
+        # Reports count a lead as converted because this client names it as its
+        # source lead (reports.py); the status and date stay for the lead page.
         lead.lead_status = 'won'
         lead.converted_on = lead.converted_on or now
         lead.updated_at = now

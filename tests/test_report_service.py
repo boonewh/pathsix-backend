@@ -39,6 +39,7 @@ def report_data(crm):
             client = db.get(Client, tenant)
             client.assigned_to = tenant
             client.source_lead_id = tenant
+            client.converted_on = now - timedelta(days=5)  # conversion is dated by the client
             client.created_at = now - timedelta(days=10)
             lead = db.get(Lead, tenant)
             lead.assigned_to = tenant

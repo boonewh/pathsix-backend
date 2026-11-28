@@ -10,7 +10,8 @@ Shared definitions (owner-approved reports design, 2026-11-28):
   A status of "won" alone is not a conversion.
 - A project is won when its status is completed ("won" is accepted as the same).
 - Money is annualized before it is added: monthly x 12, yearly and one-time as is.
-- "Current" figures (forecast, MRR, renewals, follow-ups) ignore trashed records
+- "Current" figures (forecast, renewals, follow-ups, and MRR on its as-of day)
+  ignore trashed records
   and records whose client or lead is trashed. "In this period" figures keep
   history.
 """
@@ -20,7 +21,7 @@ from sqlalchemy.orm import with_loader_criteria
 from app.models import Lead, Project, Client, Interaction, User, ActivityLog, Subscription
 from app.services.access import projects_owned_by_filter
 from app.services.base import TenantService
-from app.utils.report_range import local_now, local_today, parse_zone, report_range
+from app.utils.report_range import local_now, parse_zone, report_range
 from app.utils.sales_activity_report import build_report
 
 # Forecast weights by project status. "Active" means still a prospect by default
@@ -48,10 +49,6 @@ def _annualize(worth, value_type):
 def _project_status_key(status):
     status = (status or "").strip().lower()
     return "completed" if status == "won" else status
-
-
-def _day_start(zone):
-    return local_now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 class ReportService(TenantService):
@@ -104,10 +101,11 @@ class ReportService(TenantService):
             Client.tenant_id == self.principal.tenant_id, Client.source_lead_id == Lead.id))
 
     def _conversion_date(self):
-        first_client = select(func.min(Client.created_at)).where(
+        """When the first client was made from the lead. Lead.converted_on is not
+        used: it is stamped when the status becomes won, which can be earlier."""
+        return select(func.min(func.coalesce(Client.converted_on, Client.created_at))).where(
             Client.tenant_id == self.principal.tenant_id,
             Client.source_lead_id == Lead.id).scalar_subquery()
-        return func.coalesce(Lead.converted_on, first_client)
 
     def _lead_set(self, selected):
         """Leads created in the period: live ones, plus converted ones (conversion
@@ -143,9 +141,18 @@ class ReportService(TenantService):
             Client.tenant_id == self.principal.tenant_id, Client.deleted_at.is_(None)))
 
     def _user_filter(self, user_id):
-        if user_id is not None:
-            self._bounded_integer(user_id, "user", upper=2147483647)
-        return user_id
+        """A rep filter. A user from another company matches nothing (returns 0,
+        which no row can have) rather than attributing rows by a foreign id."""
+        if user_id is None:
+            return None
+        self._bounded_integer(user_id, "user", upper=2147483647)
+        known = self._query(User.id).filter(User.id == user_id).first()
+        return user_id if known else 0
+
+    def _today(self):
+        """The viewer's date and its midnight, read once per report."""
+        now = local_now(self.zone)
+        return now.date(), now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     # ---- reports -------------------------------------------------------------
 
@@ -190,9 +197,8 @@ class ReportService(TenantService):
         lead_filters = self._lead_set(selected)
         project_filters = [Project.tenant_id == tenant_id, Project.deleted_at.is_(None),
                            *selected.instant(Project.created_at)]
-        if user_filter:
-            tenant_user = self._query(User.id).filter(User.id == user_filter)
-            lead_filters.append(Lead.assigned_to.in_(tenant_user))
+        if user_filter is not None:
+            lead_filters.append(Lead.assigned_to == user_filter)
             project_filters.append(projects_owned_by_filter(tenant_id, user_filter))
         lead_status = _status(Lead.lead_status)
         lead_pipeline = self._query(lead_status.label("status"), func.count(Lead.id).label("count")).filter(
@@ -379,8 +385,7 @@ class ReportService(TenantService):
     def follow_up_report(self, days_threshold=30):
         """Current: overdue follow-ups (due before today) and quiet clients and leads."""
         self._bounded_integer(days_threshold, "days", lower=0)
-        today = local_today(self.zone)
-        today_start = _day_start(self.zone)
+        today, today_start = self._today()
         overdue = self._query(
             Interaction.id, Interaction.client_id, Interaction.lead_id,
             Interaction.follow_up, Interaction.summary,
@@ -501,8 +506,7 @@ class ReportService(TenantService):
         """Current: follow-ups due from today through today + days_ahead."""
         user_filter = self._user_filter(user_filter)
         self._bounded_integer(days_ahead, "days", lower=0)
-        today = local_today(self.zone)
-        today_start = _day_start(self.zone)
+        today, today_start = self._today()
         filters = [
             Interaction.follow_up.isnot(None),
             Interaction.follow_up >= today_start,
@@ -510,11 +514,10 @@ class ReportService(TenantService):
             Interaction.followup_status.in_(["pending", "rescheduled"]),
             self._live_interaction(),
         ]
-        if user_filter:
-            tenant_users = self._query(User.id).filter(User.id == user_filter)
+        if user_filter is not None:
             filters.append(or_(
-                Interaction.client_id.in_(self._query(Client.id).filter(Client.assigned_to.in_(tenant_users))),
-                Interaction.lead_id.in_(self._query(Lead.id).filter(Lead.assigned_to.in_(tenant_users))),
+                Interaction.client_id.in_(self._query(Client.id).filter(Client.assigned_to == user_filter)),
+                Interaction.lead_id.in_(self._query(Lead.id).filter(Lead.assigned_to == user_filter)),
             ))
         upcoming = self._query(
             Interaction.id, Interaction.client_id, Interaction.lead_id,
@@ -612,11 +615,23 @@ class ReportService(TenantService):
         }
 
     def subscription_income_report(self, start_date=None, end_date=None):
-        """Current MRR and ARR from active subscriptions of live clients, plus the
-        subscriptions that started in the period when a range is given."""
+        """MRR and ARR on one day (10-A): the range's end day, or today when there
+        is no end or it is in the future. A subscription counts when it had
+        started by that day and was active then: active now, or cancelled after
+        that day. Paused subscriptions don't count. Live clients only. With a
+        range, subscriptions that started in it are reported separately,
+        including those of clients trashed since."""
         selected = self._range(start_date, end_date)
+        today, _ = self._today()
+        as_of = min(selected.end, today) if selected.end else today
+        snapshot = report_range(as_of.isoformat(), as_of.isoformat(), self.zone)
         subs = self._query(Subscription).filter(
-            Subscription.status == "active", self._live_subscription()).all()
+            self._live_subscription(),
+            Subscription.start_date < snapshot.local_end,
+            or_(Subscription.status == "active",
+                and_(Subscription.status == "cancelled", Subscription.cancelled_at.isnot(None),
+                     Subscription.cancelled_at >= snapshot.utc_end)),
+        ).all()
         monthly = [s for s in subs if s.billing_cycle == "monthly"]
         yearly = [s for s in subs if s.billing_cycle == "yearly"]
         monthly_revenue = sum(s.price for s in monthly)
@@ -646,8 +661,7 @@ class ReportService(TenantService):
                 entry[key] = round(entry[key], 2)
         new_in_period = None
         if selected.start or selected.end:
-            new_subs = self._query(Subscription).filter(
-                self._live_subscription(), *selected.wall(Subscription.start_date)).all()
+            new_subs = self._query(Subscription).filter(*selected.wall(Subscription.start_date)).all()
             new_mrr = sum(s.price if s.billing_cycle == "monthly" else s.price / 12
                           for s in new_subs if s.billing_cycle in ("monthly", "yearly"))
             new_in_period = {"count": len(new_subs), "mrr": round(new_mrr, 2)}
@@ -661,8 +675,8 @@ class ReportService(TenantService):
             "yearly_revenue": round(yearly_revenue, 2),
             "by_client": clients_list,
             "new_in_period": new_in_period,
-            "scope": "current",
-            "as_of": local_today(self.zone).isoformat(),
+            "scope": "as_of",
+            "as_of": as_of.isoformat(),
             "range": selected.describe(),
         }
 
@@ -672,8 +686,7 @@ class ReportService(TenantService):
         self._bounded_integer(days_ahead, "days", lower=0)
         if cycle_filter not in RENEWAL_CYCLES:
             raise ValueError("Invalid billing cycle")
-        today = local_today(self.zone)
-        today_start = _day_start(self.zone)
+        today, today_start = self._today()
         subs = self._query(Subscription).filter(
             Subscription.status == "active",
             self._live_subscription(),
