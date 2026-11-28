@@ -210,13 +210,15 @@ def _project_record(session, principal, result_id):
     return {'id': project.id, 'name': project.project_name}
 
 
-INTERACTION_EXCLUDED = ('followup_status',)  # New interactions start as pending follow-ups.
+# New interactions start as pending follow-ups. interaction_type stays out of the
+# connector until its own reviewed task (R-2b).
+INTERACTION_EXCLUDED = ('followup_status', 'interaction_type')
 
 
 def _prepare_interaction(session, principal, value):
     data = _checked(InteractionCreateSchema, Interaction, value, INTERACTION_EXCLUDED)
     InteractionService(session, principal)._validate_parents(data.model_dump(), ('client_id', 'lead_id', 'project_id'))
-    return _with_parent(session, data.model_dump(mode='json', exclude={'followup_status'}))
+    return _with_parent(session, data.model_dump(mode='json', exclude=set(INTERACTION_EXCLUDED)))
 
 
 def _save_interaction(session, principal, inputs):

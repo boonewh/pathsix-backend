@@ -25,7 +25,9 @@ def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1,
         literal("log").label("source"), logs.id.label("event_id"), logs.user_id,
         logs.timestamp.label("occurred_at"), cast(logs.action, String).label("action"),
         logs.entity_type, logs.entity_id, logs.description.label("record_name"),
-    ).where(logs.tenant_id == tenant_id)]
+    ).where(logs.tenant_id == tenant_id, logs.change_field.is_(None))]
+    # Field-change rows (change_field set) describe what changed, not extra work,
+    # so they are left out of these counts and lists.
     # Existing rows provide reliable historical creation attribution. Logged creations
     # take precedence, including after a record is permanently deleted.
     for model, actor, time, name in (
@@ -49,6 +51,7 @@ def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1,
             logged_edit = exists(select(logs.id).where(
                 logs.tenant_id == tenant_id, logs.entity_type == kind,
                 logs.entity_id == model.id, logs.action == ActivityType.edited,
+                logs.change_field.is_(None),
             ))
             parts.append(select(literal("latest_edit"), model.id, updater, model.updated_at,
                                 literal("edited"), literal(kind), model.id, name).where(

@@ -371,7 +371,8 @@ class ReportService(TenantService):
             clients_assigned = self._query(func.count(Client.id)).filter(
                 Client.assigned_to == u.id, Client.deleted_at.is_(None)).scalar()
             activity_count = self._query(func.count(ActivityLog.id)).filter(
-                ActivityLog.user_id == u.id, *selected.instant(ActivityLog.timestamp)).scalar()
+                ActivityLog.user_id == u.id, ActivityLog.change_field.is_(None),
+                *selected.instant(ActivityLog.timestamp)).scalar()
             user_stats.append({
                 "user_id": u.id,
                 "email": u.email,

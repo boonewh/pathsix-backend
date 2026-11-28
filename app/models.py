@@ -1,5 +1,5 @@
 from sqlalchemy import Column, Integer, String, DateTime, Text, Float, ForeignKey, Table, Boolean
-from sqlalchemy.orm import relationship, backref
+from sqlalchemy.orm import relationship, backref, column_property
 from datetime import datetime
 from app.database import Base
 from sqlalchemy import Enum, Index, UniqueConstraint, JSON, ForeignKeyConstraint, CheckConstraint
@@ -220,7 +220,8 @@ class Client(Base):
     updated_by = Column(Integer, ForeignKey('users.id'), nullable=True)
     updated_at = Column(DateTime, onupdate=datetime.utcnow)
     deleted_by = Column(Integer, ForeignKey('users.id'), nullable=True)
-    assigned_to = Column(Integer, ForeignKey('users.id'), nullable=True)
+    # active_history: the audit hook needs the prior value even when it was not loaded.
+    assigned_to = column_property(Column(Integer, ForeignKey('users.id'), nullable=True), active_history=True)
     name = Column(String(100), nullable=False)
     contact_person = Column(String(100))
     contact_title = Column(String(100))
@@ -276,7 +277,8 @@ class Lead(Base):
     updated_at = Column(DateTime, onupdate=datetime.utcnow)
     deleted_at = Column(DateTime, nullable=True)
     deleted_by = Column(Integer, ForeignKey('users.id'), nullable=True)
-    assigned_to = Column(Integer, ForeignKey('users.id'), nullable=True)
+    # active_history: the audit hook needs the prior value even when it was not loaded.
+    assigned_to = column_property(Column(Integer, ForeignKey('users.id'), nullable=True), active_history=True)
     name = Column(String(100), nullable=False)
     contact_person = Column(String(100))
     contact_title = Column(String(100))
@@ -292,7 +294,7 @@ class Lead(Base):
     type = Column(String(50), nullable=True, default="None")
     notes = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
-    lead_status = Column(String(20), default="open")  # Tenant-configured; default pipeline: open, qualified, proposal, won, lost
+    lead_status = column_property(Column(String(20), default="open"), active_history=True)  # Tenant-configured; default pipeline: open, qualified, proposal, won, lost
     converted_on = Column(DateTime, nullable=True)
     lead_source = Column(String(50), nullable=True, index=True)  # Website, Referral, Cold Call, Email Campaign, etc.
 
@@ -360,7 +362,7 @@ class Project(Base):
     primary_contact_phone = Column(String(20), nullable=True)
     primary_contact_phone_label = Column(String(20), nullable=True)
     notes = Column(Text, nullable=True)
-    project_status = Column(String(20), nullable=False)  # active (prospect), pending, completed (won), cancelled, lost
+    project_status = column_property(Column(String(20), nullable=False), active_history=True)  # active (prospect), pending, completed (won), cancelled, lost
     project_start = Column(DateTime, nullable=True)
     project_end = Column(DateTime, nullable=True)
     project_worth = Column(Float, nullable=True)
@@ -371,7 +373,8 @@ class Project(Base):
     last_updated_by = Column(Integer, ForeignKey('users.id'), nullable=True)
     deleted_at = Column(DateTime, nullable=True)
     deleted_by = Column(Integer, ForeignKey('users.id'), nullable=True)
-    assigned_to = Column(Integer, ForeignKey('users.id'), nullable=True)
+    # active_history: the audit hook needs the prior value even when it was not loaded.
+    assigned_to = column_property(Column(Integer, ForeignKey('users.id'), nullable=True), active_history=True)
 
     # ✅ Relationships to access names in API
     client = relationship("Client", backref="projects")
@@ -397,8 +400,15 @@ class Interaction(Base):
     contact_date = Column(DateTime, default=datetime.utcnow)
     outcome = Column(String(255))
     notes = Column(Text)
-    follow_up = Column(DateTime, nullable=True)
-    followup_status = Column(Enum(FollowUpStatus), default=FollowUpStatus.pending, nullable=False)
+    follow_up = column_property(Column(DateTime, nullable=True), active_history=True)
+    followup_status = column_property(
+        Column(Enum(FollowUpStatus), default=FollowUpStatus.pending, nullable=False), active_history=True)
+    # Optional kind of contact: call, meeting, email, text or other (blank = not recorded).
+    interaction_type = Column(String(20), nullable=True)
+    __table_args__ = (
+        CheckConstraint("interaction_type IN ('call','meeting','email','text','other')",
+                        name='ck_interactions_interaction_type'),
+    )
     summary = Column(String(255))
 
     # Relationships
@@ -427,6 +437,12 @@ class ActivityLog(Base):
     entity_id = Column(Integer, nullable=False)
     timestamp = Column(DateTime, default=datetime.now, index=True)
     description = Column(Text)
+    # Field-change rows (action "edited"): which tracked field changed, from what
+    # to what, and for follow-ups the time that was due. NULL on ordinary rows.
+    change_field = Column(String(30), nullable=True)
+    old_value = Column(String(64), nullable=True)
+    new_value = Column(String(64), nullable=True)
+    due_at = Column(DateTime, nullable=True)
 
     def __repr__(self):
         return f"<ActivityLog {self.action.value} {self.entity_type} {self.entity_id}>"

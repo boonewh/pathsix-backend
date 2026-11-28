@@ -49,3 +49,18 @@ def test_review_page_gets_wording_and_fields_from_the_registry(oauth):
     assert after['presentation']['done'] == 'Lead created' and 'fields' not in after['presentation']
     with oauth.admin() as db:
         assert db.get(AIWriteAction, action['action_id']).kind == 'create_lead'
+
+
+def test_connector_does_not_offer_or_accept_interaction_type_until_its_own_task():
+    """R-2 adds interaction_type to the web schemas only; R-2b reviews it for the connector."""
+    from app.services.ai_action_kinds import CREATE_INTERACTION
+    from app.services.ai_update_kinds import ENTITIES, UPDATE_KINDS
+    from app.mcp_action_tools import proposal_schema, update_schema
+    assert 'interaction_type' not in proposal_schema(CREATE_INTERACTION)['properties']
+    entity = ENTITIES['interaction']
+    assert 'interaction_type' not in entity.fields
+    changes = update_schema(UPDATE_KINDS['update_interaction'], entity)['properties']['changes']['properties']
+    assert 'interaction_type' not in changes
+    with pytest.raises(ValueError):
+        CREATE_INTERACTION.prepare(None, None, {'summary': 'Call', 'contact_date': '2026-11-01T10:00:00',
+                                                'client_id': 1, 'interaction_type': 'call'})
