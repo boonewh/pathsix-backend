@@ -20,8 +20,19 @@ from migrations.versions import activity_change_fields
 
 @pytest.fixture
 def legacy(updates_legacy):
+    """The connector migration chain plus the two CRM tables this migration alters,
+    as they were before it (the chain's fixture creates identity tables only)."""
     engine, schema = updates_legacy
     updates_upgrade(engine, schema)
+    with engine.begin() as c:
+        c.execute(text(f'SET LOCAL search_path="{schema}"'))
+        c.execute(text("""CREATE TABLE activity_logs (id serial PRIMARY KEY, tenant_id integer NOT NULL,
+            user_id integer NOT NULL, action varchar(20) NOT NULL, entity_type varchar(50) NOT NULL,
+            entity_id integer NOT NULL, timestamp timestamp, description text)"""))
+        c.execute(text("""CREATE TABLE interactions (id serial PRIMARY KEY, tenant_id integer NOT NULL,
+            client_id integer, summary varchar(255), followup_status varchar(20) NOT NULL)"""))
+        c.execute(text("INSERT INTO activity_logs (tenant_id, user_id, action, entity_type, entity_id, timestamp) "
+                       "VALUES (1, 1, 'edited', 'lead', 1, now())"))
     return engine, schema
 
 
@@ -44,9 +55,9 @@ def test_columns_and_kind_check_are_added(legacy):
         logs = {col['name'] for col in inspect(c).get_columns('activity_logs', schema=schema)}
         assert {'change_field', 'old_value', 'new_value', 'due_at'} <= logs
         assert 'interaction_type' in {col['name'] for col in inspect(c).get_columns('interactions', schema=schema)}
-        tenant = c.execute(text('SELECT tenant_id FROM users WHERE id=1')).scalar_one()
-        client = c.execute(text("INSERT INTO clients (tenant_id, created_by, name, created_at) "
-                                "VALUES (:t, 1, 'Synthetic client', now()) RETURNING id"), {'t': tenant}).scalar_one()
+        # Existing rows keep NULL change columns.
+        assert c.execute(text('SELECT change_field FROM activity_logs')).scalar_one() is None
+        tenant, client = 1, 1
         c.execute(text("INSERT INTO interactions (tenant_id, client_id, summary, followup_status, interaction_type) "
                        "VALUES (:t, :c, 'Synthetic call', 'pending', 'call')"), {'t': tenant, 'c': client})
         with pytest.raises(DBAPIError) as bad:

@@ -3,11 +3,16 @@
 Synthetic data only. Each test names the brief's acceptance criterion (r2-brief.md).
 """
 import json
+import os
 from datetime import datetime, timedelta
 
 import pytest
 
 from test_security_boundaries import crm
+from test_mcp_reads import oauth
+from test_mcp_record_updates import updater, token, propose, approve
+from app.services.database_context import bind_principal
+from app.utils import auth_utils
 from app.models import ActivityLog, Client, Interaction, Lead, Project, User
 from app.services.leads import LeadService
 from app.schemas.leads import LeadUpdateSchema
@@ -44,15 +49,16 @@ def test_lead_status_change_writes_one_row_and_no_op_writes_none(team):
     assert rows == [("lead", 1, "lead_status", "open", "qualified", 1, 1, None)]
 
 
-def test_prior_value_is_right_even_when_the_record_was_expired(team):
+def test_prior_value_is_right_even_when_the_attribute_was_never_loaded(team):
     _, factory = team
     with factory() as db:
         db.get(Lead, 1).lead_status = "proposal"
         db.commit()
     with factory() as db:
+        bind_principal(db, Principal(1, 1, frozenset({"admin"})))
         lead = db.get(Lead, 1)
-        db.expire(lead)  # nothing loaded: active history must fetch the prior value
-        LeadService(db, Principal(1, 1, frozenset({"admin"}))).update(1, LeadUpdateSchema(lead_status="lost"))
+        db.expire(lead)
+        lead.lead_status = "lost"  # set without loading: active history must fetch the prior value
         db.commit()
     assert changes(factory, change_field="lead_status")[-1][3:5] == ("proposal", "lost")
 
@@ -91,6 +97,15 @@ def test_completing_and_rescheduling_follow_ups_record_the_due_time(team):
         ("follow_up", due.isoformat(), "2026-09-12T15:00:00", due),
         ("followup_status", "pending", "completed", datetime(2026, 9, 12, 15)),
     ]
+
+
+def test_completion_with_a_date_move_keeps_the_due_time_in_effect_before_the_save(team):
+    """due_at is always the follow-up time that was due before this save."""
+    call, factory = team
+    assert call("PUT", "/api/interactions/1", {"followup_status": "completed",
+                                               "follow_up": "2026-09-15T10:00:00"})[0] == 200
+    rows = changes(factory, entity_type="interaction", entity_id=1)
+    assert [(r[2], r[4], r[7]) for r in rows] == [("followup_status", "completed", datetime(2026, 9, 10))]
 
 
 def test_one_save_that_changes_status_and_date_is_one_row(team):
@@ -135,16 +150,20 @@ def test_an_already_won_lead_records_nothing_on_conversion(team):
 
 # 5. connector-style writes carry the acting user ----------------------------------------
 
-def test_changes_through_a_connector_principal_are_attributed(team):
-    _, factory = team
-    with factory() as db:
-        principal = Principal(4, 1, frozenset(), connection_type="mcp")
-        db.get(Lead, 1).assigned_to = 4
-        db.commit()
-        LeadService(db, principal).update(1, LeadUpdateSchema(lead_status="proposal"))
-        db.commit()
-    rows = changes(factory, change_field="lead_status")
-    assert [(r[4], r[5]) for r in rows] == [("proposal", 4)]
+def test_an_approved_connector_update_is_recorded_for_the_approving_user(updater):
+    raw = token(updater)
+    proposed = propose(updater, raw, "lead", 1, {"lead_status": "qualified"})
+    assert not proposed.get("isError"), proposed
+    assert not approve(updater, raw, "lead", proposed).get("isError")
+    with updater.admin() as db:
+        rows = db.query(ActivityLog).filter(ActivityLog.change_field == "lead_status").all()
+        assert [(r.entity_id, r.old_value, r.new_value, r.user_id, r.tenant_id) for r in rows] == [
+            (1, "open", "qualified", 1, 1)]
+
+
+def test_connector_update_refuses_interaction_type(updater):
+    raw = token(updater)
+    assert propose(updater, raw, "interaction", 1, {"interaction_type": "call"})["isError"]
 
 
 def test_writes_without_a_principal_record_nothing(team):
@@ -196,6 +215,19 @@ def test_interaction_type_saves_validates_and_is_returned(team):
 
 
 # 9. tenant scope -----------------------------------------------------------------------------
+
+@pytest.mark.skipif(not os.getenv("SECURITY_TEST_DATABASE_URL") or not os.getenv("SECURITY_TEST_ROLE"),
+                    reason="row-level security needs the PostgreSQL runtime role")
+def test_each_company_sees_only_its_own_change_rows_under_row_security(team):
+    call, factory = team
+    assert call("PUT", "/api/leads/2", {"lead_status": "qualified"}, user=2)[0] == 200
+    assert call("PUT", "/api/leads/1", {"lead_status": "proposal"})[0] == 200
+    for user, tenant in ((1, 1), (2, 2)):
+        with auth_utils.SessionLocal() as db:  # the restricted runtime role
+            bind_principal(db, Principal(user, tenant, frozenset({"admin"})))
+            seen = db.query(ActivityLog.tenant_id).filter(ActivityLog.change_field.isnot(None)).all()
+            assert seen and {row.tenant_id for row in seen} == {tenant}
+
 
 def test_change_rows_belong_to_the_changed_records_tenant(team):
     call, factory = team

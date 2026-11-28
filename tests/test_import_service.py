@@ -62,8 +62,15 @@ def test_partial_import_is_tenant_bound_and_uses_shared_lead_rules(crm, restrict
         assert len(rows) == 2
         assert all((r.tenant_id, r.created_by, r.assigned_to, r.lead_status)==(1,1,1,'Prospecting') for r in rows)
         assert rows[0].email == 'one@example.com'
-        events = db.query(ActivityLog).filter(ActivityLog.entity_id.in_([r.id for r in rows]), ActivityLog.entity_type=='lead').all()
+        events = db.query(ActivityLog).filter(ActivityLog.entity_id.in_([r.id for r in rows]), ActivityLog.entity_type=='lead',
+                                              ActivityLog.change_field.is_(None)).all()
         assert len(events) == 2 and all(e.tenant_id==1 and e.user_id==1 for e in events)
+        # R-2: each imported lead also records its initial stage and assignee.
+        changes = db.query(ActivityLog).filter(ActivityLog.entity_id.in_([r.id for r in rows]),
+                                               ActivityLog.change_field.isnot(None)).all()
+        assert sorted((c.change_field, c.old_value, c.new_value) for c in changes) == [
+            ('assigned_to', None, '1'), ('assigned_to', None, '1'),
+            ('lead_status', None, 'prospecting'), ('lead_status', None, 'prospecting')]
         assert db.get(Lead, 2).name == 'Private lead 2'
 
 
@@ -136,7 +143,10 @@ def test_row_constraint_failure_rolls_back_only_its_own_lead_and_audit(crm, monk
         assert result.notification['body'].count('- ')==2
         db.commit()
     with factory() as db:
-        assert db.query(Lead).count()==4 and db.query(ActivityLog).count()==2
+        assert db.query(Lead).count()==4
+        assert db.query(ActivityLog).filter(ActivityLog.change_field.is_(None)).count()==2
+        # The failed row's change rows rolled back with it: two leads x (stage, assignee).
+        assert db.query(ActivityLog).filter(ActivityLog.change_field.isnot(None)).count()==4
         assert not db.query(Lead).filter(Lead.name=='Bad').count()
 
 
