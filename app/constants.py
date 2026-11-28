@@ -42,6 +42,9 @@ CLIENT_STATUS_OPTIONS = ["new", "prospect", "active", "inactive"]
 # Phone labels
 PHONE_LABELS = ["work", "mobile", "home", "fax", "other"]
 
+# Interaction kinds (optional; blank means not recorded)
+INTERACTION_TYPE_OPTIONS = ["call", "meeting", "email", "text", "other"]
+
 # Follow-up options (Interaction)
 FOLLOW_UP_STATUS_OPTIONS = ["pending", "contacted", "completed", "rescheduled"]
 

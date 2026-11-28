@@ -304,3 +304,22 @@ def test_raw_row_proof_fails_when_policy_is_weakened(rls_runtime):
         db.execute(text(f'ALTER POLICY crm_all ON "{schema}".clients USING (true)'))
         db.commit()
     with pytest.raises(AssertionError): scoped()
+
+
+def test_activity_change_rows_are_visible_only_to_their_company(rls_runtime):
+    """R-2 change rows live in activity_logs and inherit its forced tenant row security."""
+    from app.models import ActivityLog, ActivityType
+    from app.services.database_context import bind_principal
+    from app.services.principal import Principal
+    runtime, admin, _ = rls_runtime
+    with admin() as db:
+        for tenant in (1, 2):
+            db.add(ActivityLog(tenant_id=tenant, user_id=tenant, action=ActivityType.edited, entity_type='lead',
+                               entity_id=tenant, timestamp=datetime.utcnow(), change_field='lead_status',
+                               old_value='open', new_value='qualified'))
+        db.commit()
+    for tenant in (1, 2):
+        with runtime() as db:
+            bind_principal(db, Principal(tenant, tenant, frozenset({'admin'})))
+            seen = db.query(ActivityLog.tenant_id).filter(ActivityLog.change_field.isnot(None)).all()
+            assert [row.tenant_id for row in seen] == [tenant]

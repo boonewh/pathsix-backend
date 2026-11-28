@@ -171,7 +171,9 @@ ENTITIES = {
                       choices={'project_status': PROJECT_STATUSES, 'value_type': VALUE_TYPES,
                                'type': _business_types}),
     'interaction': Entity('interaction', 'interaction_id', Interaction, InteractionUpdateSchema,
-                          tuple(f for f in InteractionUpdateSchema.model_fields if f not in PARENTS),
+                          # interaction_type stays out of the connector until R-2b.
+                          tuple(f for f in InteractionUpdateSchema.model_fields
+                                if f not in PARENTS and f != 'interaction_type'),
                           _interaction, lambda s, p, i, d: InteractionService(s, p).update(i, d),
                           name=lambda r: r.summary,
                           required=('summary', 'contact_date', 'followup_status'), raw_phones=('phone',)),

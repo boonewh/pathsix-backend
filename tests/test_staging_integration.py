@@ -19,20 +19,22 @@ def test_service_defaults_and_transactional_history(crm, status):
         service = LeadService(db, Principal(1, 1, frozenset({'admin'})))
         lead_id = service.create(LeadCreateSchema(name='Direct service', lead_status=status))
         assert service.detail(lead_id)['lead_status'] == 'prospecting'
-        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id).count() == 1
+        stage = db.query(ActivityLog).filter(ActivityLog.entity_id == lead_id, ActivityLog.change_field == 'lead_status').one()
+        assert (stage.old_value, stage.new_value, stage.user_id) == (None, 'prospecting', 1)
+        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id, change_field=None).count() == 1
         db.commit()
         service.update(lead_id, LeadUpdateSchema(notes='Rollback'))
         db.rollback()
-        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id).count() == 1
+        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id, change_field=None).count() == 1
         service.bulk_delete([lead_id])
         db.commit()
-        events = db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id).all()
+        events = db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id, change_field=None).all()
         assert sorted(e.action.value for e in events) == ['created', 'deleted']
         assert all((e.user_id, e.tenant_id) == (1, 1) for e in events)
         service.bulk_purge([lead_id])
         db.rollback()
         assert db.get(Lead, lead_id) is not None
-        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id).count() == 2
+        assert db.query(ActivityLog).filter_by(entity_type='lead', entity_id=lead_id, change_field=None).count() == 2
 
 
 def test_report_contract_and_tenant_isolation_over_http(crm):

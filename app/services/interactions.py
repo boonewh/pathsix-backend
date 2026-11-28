@@ -125,6 +125,7 @@ class InteractionService(TenantService):
                         i.client.secondary_phone_label if i.client else None
                     )
                     or (i.lead.secondary_phone_label if i.lead else None),
+                    "interaction_type": i.interaction_type,
                     "followup_status": i.followup_status.value
                     if i.followup_status
                     else None,
@@ -166,6 +167,7 @@ class InteractionService(TenantService):
             email=str(data.email) if data.email else None,
             phone=data.phone,
             followup_status=data.followup_status or FollowUpStatus.pending,
+            interaction_type=data.interaction_type,
         )
         self.session.add(interaction)
         self.session.flush()
@@ -505,6 +507,7 @@ class InteractionService(TenantService):
                     or (i.client.phone if i.client else None)
                     or (i.lead.phone if i.lead else None)
                     or (i.project.primary_contact_phone if i.project else None),
+                    "interaction_type": i.interaction_type,
                     "followup_status": i.followup_status.value
                     if i.followup_status
                     else None,

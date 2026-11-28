@@ -6,7 +6,10 @@ Step 1A of validation implementation.
 from typing import Optional
 from datetime import datetime
 from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
+from typing import Literal
 from app.models import FollowUpStatus
+
+InteractionType = Literal["call", "meeting", "email", "text", "other"]
 
 class InteractionCreateSchema(BaseModel):
     """Schema for creating a new interaction via POST /api/interactions"""
@@ -30,6 +33,12 @@ class InteractionCreateSchema(BaseModel):
     email: Optional[EmailStr] = Field(None, description="Email address used for contact")
     phone: Optional[str] = Field(None, max_length=20, description="Phone number used for contact")
     followup_status: Optional[FollowUpStatus] = Field(None, description="Follow-up status")
+    interaction_type: Optional[InteractionType] = Field(None, description="Call, meeting, email, text or other")
+
+    @field_validator("interaction_type", mode="before")
+    @classmethod
+    def blank_type_is_none(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("email", mode="before")
     @classmethod
@@ -69,6 +78,12 @@ class InteractionUpdateSchema(BaseModel):
     email: Optional[EmailStr] = Field(None, description="Email address used for contact")
     phone: Optional[str] = Field(None, max_length=20, description="Phone number used for contact")
     followup_status: Optional[FollowUpStatus] = Field(None, description="Follow-up status")
+    interaction_type: Optional[InteractionType] = Field(None, description="Call, meeting, email, text or other")
+
+    @field_validator("interaction_type", mode="before")
+    @classmethod
+    def blank_type_is_none(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("email", mode="before")
     @classmethod
