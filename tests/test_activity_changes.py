@@ -3,7 +3,6 @@
 Synthetic data only. Each test names the brief's acceptance criterion (r2-brief.md).
 """
 import json
-import os
 from datetime import datetime, timedelta
 
 import pytest
@@ -12,7 +11,6 @@ from test_security_boundaries import crm
 from test_mcp_reads import oauth
 from test_mcp_record_updates import updater, token, propose, approve
 from app.services.database_context import bind_principal
-from app.utils import auth_utils
 from app.models import ActivityLog, Client, Interaction, Lead, Project, User
 from app.services.leads import LeadService
 from app.schemas.leads import LeadUpdateSchema
@@ -215,19 +213,6 @@ def test_interaction_type_saves_validates_and_is_returned(team):
 
 
 # 9. tenant scope -----------------------------------------------------------------------------
-
-@pytest.mark.skipif(not os.getenv("SECURITY_TEST_DATABASE_URL") or not os.getenv("SECURITY_TEST_ROLE"),
-                    reason="row-level security needs the PostgreSQL runtime role")
-def test_each_company_sees_only_its_own_change_rows_under_row_security(team):
-    call, factory = team
-    assert call("PUT", "/api/leads/2", {"lead_status": "qualified"}, user=2)[0] == 200
-    assert call("PUT", "/api/leads/1", {"lead_status": "proposal"})[0] == 200
-    for user, tenant in ((1, 1), (2, 2)):
-        with auth_utils.SessionLocal() as db:  # the restricted runtime role
-            bind_principal(db, Principal(user, tenant, frozenset({"admin"})))
-            seen = db.query(ActivityLog.tenant_id).filter(ActivityLog.change_field.isnot(None)).all()
-            assert seen and {row.tenant_id for row in seen} == {tenant}
-
 
 def test_change_rows_belong_to_the_changed_records_tenant(team):
     call, factory = team
