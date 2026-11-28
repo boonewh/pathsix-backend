@@ -360,7 +360,7 @@ class Project(Base):
     primary_contact_phone = Column(String(20), nullable=True)
     primary_contact_phone_label = Column(String(20), nullable=True)
     notes = Column(Text, nullable=True)
-    project_status = Column(String(20), nullable=False) # Valid values: "pending", "won", "lost"
+    project_status = Column(String(20), nullable=False)  # active (prospect), pending, completed (won), cancelled, lost
     project_start = Column(DateTime, nullable=True)
     project_end = Column(DateTime, nullable=True)
     project_worth = Column(Float, nullable=True)

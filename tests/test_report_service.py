@@ -85,7 +85,9 @@ def test_every_report_has_direct_and_http_tenant_boundaries_and_pure_reads(repor
             assert status == 200, (name, raw)
             assert json.loads(raw) == direct[name], name
         assert direct["get_reports"] == {"lead_count": 1, "converted_leads": 1, "project_count": 1,
-            "won_projects": 1, "lost_projects": 0, "total_won_value": 120}
+            "won_projects": 1, "lost_projects": 0, "total_won_value": 1440,  # annualized
+            "value_basis": "annualized", "scope": "created_in_period",
+            "range": {"start_date": None, "end_date": None, "timezone": "UTC"}}
         assert direct["sales_pipeline"]["projects"][0]["count"] == 1
         assert direct["conversion_rate_report"]["overall"]["avg_days_to_convert"] == 5
         assert direct["project_performance_report"]["avg_duration_days"] == 5
@@ -171,10 +173,11 @@ def test_historical_deleted_conversion_and_date_contract(report_data):
         db.commit()
     with auth_utils.SessionLocal() as db:
         service = ReportService(db, Principal(1, 1, frozenset({"admin"})))
-        assert service.sales_pipeline()["leads"] == []
+        # A converted lead is trashed by conversion but still counts as won.
+        assert service.sales_pipeline()["leads"] == [{"status": "won", "count": 1}]
         assert service.lead_source_report()["sources"][0]["converted"] == 1
         assert service.converted_leads_report()["total"] == 1
         assert service.get_reports(start_date="2000-01-01T00:00:00Z", end_date="2000-01-02T00:00:00Z")["project_count"] == 0
-        # Pipeline's user filter historically applies to leads only.
-        assert service.sales_pipeline(user_filter=2)["projects"][0]["count"] == 1
+        # The rep filter covers projects too (R-1); user 2 belongs to another company.
+        assert service.sales_pipeline(user_filter=2)["projects"] == []
         assert service.sales_activity_report(user_id=2)["events"] == []

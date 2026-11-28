@@ -1,4 +1,8 @@
-"""HTTP adapters for tenant-bound admin reports."""
+"""HTTP adapters for tenant-bound admin reports.
+
+Every report accepts an optional `tz` (IANA time zone, e.g. America/Chicago);
+date ranges are whole days in that zone, both ends included. Default: UTC.
+"""
 from quart import Blueprint, jsonify, request
 from app.database import SessionLocal
 from app.services.reports import ReportService
@@ -7,10 +11,12 @@ from app.utils.auth_utils import requires_auth
 reports_bp = Blueprint("reports", __name__, url_prefix="/api/reports")
 
 
-def _respond(operation):
+def _respond(operation, timezone_name=None):
     with SessionLocal() as session:
         try:
-            return jsonify(operation(ReportService(session, request.principal)))
+            service = ReportService(session, request.principal,
+                                    timezone_name if timezone_name is not None else request.args.get("tz"))
+            return jsonify(operation(service))
         except PermissionError as exc:
             return jsonify({"error": str(exc)}), 403
         except (ValueError, OverflowError):
@@ -46,7 +52,7 @@ async def summary_report():
     return _respond(lambda service: service.get_reports(
         start_date=data.get('start_date'),
         end_date=data.get('end_date'),
-    ))
+    ), data.get('tz'))
 
 
 @reports_bp.route("/pipeline", methods=["GET"])

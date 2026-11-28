@@ -1,25 +1,20 @@
 """Actor-based reporting with database-side filtering, grouping and pagination."""
-from datetime import datetime, timedelta
+from app.utils.report_range import UTC, report_range
 from sqlalchemy import select, union_all, literal, exists, func, case, and_, cast, String
 from app.models import Lead, Client, Project, Interaction, ActivityLog, ActivityType, User, Subscription, File
 
 
-def date_bounds(start, end):
-    def parse(value):
-        if not value:
-            return None
-        parsed = datetime.strptime(value, "%Y-%m-%d")
-        if parsed.strftime("%Y-%m-%d") != value:
+def date_bounds(start, end, zone=UTC):
+    """Whole local days, both included, as naive UTC bounds (upper exclusive)."""
+    for value in (start, end):
+        if value and (not isinstance(value, str) or len(value) != 10):
             raise ValueError("Use YYYY-MM-DD dates")
-        return parsed
-    lower, upper = parse(start), parse(end)
-    if lower and upper and lower > upper:
-        raise ValueError("Start date must be on or before end date")
-    return lower, upper + timedelta(days=1) if upper else None
+    selected = report_range(start, end, zone)
+    return selected.utc_start, selected.utc_end
 
 
-def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1, per_page=50):
-    lower, upper = date_bounds(start, end)
+def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1, per_page=50, zone=UTC):
+    lower, upper = date_bounds(start, end, zone)
     logs = ActivityLog
     parts = [select(
         literal("log").label("source"), logs.id.label("event_id"), logs.user_id,
@@ -107,4 +102,4 @@ def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1,
         item["email"] = emails.get(item["user_id"], "Author not recorded")
         details.append(item)
     return dict(users=summary, events=details, total=total, page=page, per_page=per_page,
-                unattributed_total=totals.get(None, (0,) * len(keys))[-1], timezone="UTC")
+                unattributed_total=totals.get(None, (0,) * len(keys))[-1], timezone=zone.key)
