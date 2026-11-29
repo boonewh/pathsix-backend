@@ -216,3 +216,110 @@ def test_purge_takes_the_record_primary_person_but_extra_people_still_block(crm)
         with pytest.raises(Exception) as caught:
             PurgeService(db, ADMIN).purge("leads", [other_id], single=True)
         assert caught.value.blocked[0]["dependencies"] == [{"kind": "contacts", "count": 1}]
+
+
+def _client_with_jane(db, owner_id=1):
+    """A client owned by someone other than ORDINARY, with Jane as its primary person,
+    and a project on it assigned to ORDINARY alone."""
+    client_id = ClientService(db, ADMIN).create(ClientCreateSchema(
+        name="ACME", contact_person="Jane Doe", email="jane@acme.example.com", phone="555-010-1234"))
+    project_id = ProjectService(db, ADMIN).create(ProjectCreateSchema(
+        project_name="Roof", client_id=client_id, primary_contact_name="Jane Doe"))["id"]
+    db.get(Client, client_id).assigned_to = owner_id
+    db.get(Project, project_id).assigned_to = ORDINARY.user_id
+    db.commit()
+    [jane] = people(db, client_id=client_id)
+    assert db.get(Project, project_id).primary_contact_id == jane.id
+    return client_id, project_id, jane.id
+
+
+def test_project_only_rep_cannot_change_the_clients_person(crm):
+    """C-1: a rep assigned only to the project edits a copy, never the client owner's person."""
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+    with admin_factory() as db:
+        service = ProjectService(db, ORDINARY)
+        # A save that repeats what the form showed touches nobody.
+        service.update(project_id, ProjectUpdateSchema(primary_contact_name="Jane Doe",
+                                                       primary_contact_email="jane@acme.example.com"))
+        db.commit()
+        assert db.get(Project, project_id).primary_contact_id == jane_id
+        service.update(project_id, ProjectUpdateSchema(primary_contact_email="evil@example.com"))
+        db.commit()
+    with admin_factory() as db:
+        [jane] = people(db, client_id=client_id)
+        assert (jane.id, jane.email, jane.phone) == (jane_id, "jane@acme.example.com", "+15550101234")
+        [copy] = people(db, project_id=project_id)
+        assert copy.is_primary and copy.client_id is None
+        assert (copy.display_name, copy.email) == ("Jane Doe", "evil@example.com")
+        assert db.get(Project, project_id).primary_contact_id == copy.id
+        detail = ProjectService(db, ADMIN).detail(project_id)
+        assert detail["primary_contact_email"] == "evil@example.com"
+
+
+def test_project_only_rep_clearing_the_person_leaves_the_client_person(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+    with admin_factory() as db:
+        ProjectService(db, ORDINARY).update(project_id, ProjectUpdateSchema(
+            primary_contact_name=None, primary_contact_title=None,
+            primary_contact_email=None, primary_contact_phone=None))
+        db.commit()
+    with admin_factory() as db:
+        assert [c.id for c in people(db, client_id=client_id)] == [jane_id]
+        assert db.get(Contact, jane_id).email == "jane@acme.example.com"
+        assert db.get(Project, project_id).primary_contact_id is None
+
+
+def test_project_only_rep_neither_matches_nor_adds_client_people(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+        project = db.get(Project, project_id)
+        project.primary_contact = None
+        db.commit()
+    with admin_factory() as db:
+        service = ProjectService(db, ORDINARY)
+        # The name matches Jane: linking her would show her phone; filling her gaps would edit her.
+        service.update(project_id, ProjectUpdateSchema(primary_contact_name="Jane Doe",
+                                                       primary_contact_title="Site lead"))
+        db.commit()
+    with admin_factory() as db:
+        [jane] = people(db, client_id=client_id)
+        assert (jane.id, jane.title) == (jane_id, None)
+        [own] = people(db, project_id=project_id)
+        assert (own.display_name, own.title, own.phone) == ("Jane Doe", "Site lead", None)
+        assert db.get(Project, project_id).primary_contact_id == own.id
+
+
+def test_client_owner_still_edits_the_shared_person(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db, owner_id=ORDINARY.user_id)
+    with admin_factory() as db:
+        ProjectService(db, ORDINARY).update(project_id, ProjectUpdateSchema(primary_contact_title="Owner"))
+        db.commit()
+    with admin_factory() as db:
+        assert db.get(Contact, jane_id).title == "Owner"
+        assert people(db, project_id=project_id) == []
+        assert db.get(Project, project_id).primary_contact_id == jane_id
+
+
+def test_reparented_project_lets_go_of_the_old_clients_person(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+        other_id = ClientService(db, ADMIN).create(ClientCreateSchema(name="Other Co", contact_person="Ray Site"))
+        db.commit()
+        ProjectService(db, ADMIN).update(project_id, ProjectUpdateSchema(client_id=other_id))
+        db.commit()
+    with admin_factory() as db:
+        project = db.get(Project, project_id)
+        assert project.primary_contact_id != jane_id
+        assert project.primary_contact.client_id == other_id
+        # Jane's details came along as a person of the new client; Jane herself is untouched.
+        assert project.primary_contact.display_name == "Jane Doe"
+        assert [c.id for c in people(db, client_id=client_id)] == [jane_id]
+        assert sorted(c.display_name for c in people(db, client_id=other_id)) == ["Jane Doe", "Ray Site"]
