@@ -944,8 +944,8 @@ def _link_project_contact(session, project):
 
 
 def _same_value(current, value):
-    # Exact, like the connector's review comparison: any visible change is a change.
-    return (None if current == '' else current) == (None if value == '' else value)
+    # Exact, like the connector's review comparison: anything it shows as a change is one.
+    return current == value
 
 
 def _parent_changed(project):
