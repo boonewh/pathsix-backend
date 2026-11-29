@@ -9,7 +9,7 @@ from alembic import op
 from sqlalchemy import text, inspect
 
 revision = 'activity_change_fields'
-down_revision = 'mcp_record_updates'
+down_revision = 'contacts_unified'
 branch_labels = depends_on = None
 
 LOG_COLUMNS = ('change_field', 'old_value', 'new_value', 'due_at')
