@@ -837,16 +837,33 @@ def _project_owns(contact, project):
     return contact.project is project or (contact.project_id is not None and contact.project_id == project.id)
 
 
+def _effective_id(obj, key, relation):
+    """The foreign key in effect: a key set in this flush wins over a loaded relationship,
+    which may still point at the old parent; an unflushed relationship counts otherwise."""
+    from sqlalchemy import inspect as _inspect
+    value = getattr(obj, key)
+    if value is not None or _inspect(obj).attrs[key].history.has_changes():
+        return value
+    parent = obj.__dict__.get(relation)
+    return parent.id if parent is not None else None
+
+
 def _belongs_to_project(contact, project):
-    """Whether the contact is the project's own person or one of its current parent's."""
+    """Whether the contact is the project's own person or one of its current parent's.
+
+    Compared by foreign keys only, so a reparented project never keeps (or edits)
+    the old parent's person through a stale loaded relationship.
+    """
     if _project_owns(contact, project):
         return True
-    if contact.client_id is not None or contact.client is not None:
-        return (project.client_id is not None and project.lead_id is None
-                and (contact.client_id == project.client_id or contact.client is project.client))
-    if contact.lead_id is not None or contact.lead is not None:
-        return (project.lead_id is not None and project.client_id is None
-                and (contact.lead_id == project.lead_id or contact.lead is project.lead))
+    client_id = _effective_id(project, 'client_id', 'client')
+    lead_id = _effective_id(project, 'lead_id', 'lead')
+    contact_client = _effective_id(contact, 'client_id', 'client')
+    if contact_client is not None:
+        return lead_id is None and contact_client == client_id
+    contact_lead = _effective_id(contact, 'lead_id', 'lead')
+    if contact_lead is not None:
+        return client_id is None and contact_lead == lead_id
     return False
 
 
@@ -867,9 +884,10 @@ def _link_project_contact(session, project):
     values.update(changes)
     if contact is not None and not _belongs_to_project(contact, project):
         # Reparented: the old parent's person is no longer this project's to
-        # show or edit. Its details are carried over and linked afresh below.
+        # show or edit. Only details sent with this save are linked afresh below
+        # (a lead conversion moves the person itself, so it never gets here).
         project.primary_contact = contact = None
-        changes = {field: value for field, value in values.items() if value is not None}
+        values = {field: changes.get(field) for field in PROJECT_CONTACT_COLUMNS}
     has_parent = project.client_id is not None or project.lead_id is not None
     if (contact is not None and not _project_owns(contact, project)
             and not _may_write_parent_people(session, project)):
@@ -926,8 +944,8 @@ def _link_project_contact(session, project):
 
 
 def _same_value(current, value):
-    norm = lambda v: ' '.join(str(v).split()).lower() if v not in (None, '') else None
-    return norm(current) == norm(value)
+    # Exact, like the connector's review comparison: any visible change is a change.
+    return (None if current == '' else current) == (None if value == '' else value)
 
 
 def _parent_changed(project):

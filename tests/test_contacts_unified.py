@@ -316,10 +316,85 @@ def test_reparented_project_lets_go_of_the_old_clients_person(crm):
         ProjectService(db, ADMIN).update(project_id, ProjectUpdateSchema(client_id=other_id))
         db.commit()
     with admin_factory() as db:
-        project = db.get(Project, project_id)
-        assert project.primary_contact_id != jane_id
-        assert project.primary_contact.client_id == other_id
-        # Jane's details came along as a person of the new client; Jane herself is untouched.
-        assert project.primary_contact.display_name == "Jane Doe"
+        # Moving a project does not take the old client's person, nor make one at the new client.
+        assert db.get(Project, project_id).primary_contact_id is None
         assert [c.id for c in people(db, client_id=client_id)] == [jane_id]
-        assert sorted(c.display_name for c in people(db, client_id=other_id)) == ["Jane Doe", "Ray Site"]
+        assert [c.display_name for c in people(db, client_id=other_id)] == ["Ray Site"]
+
+
+def test_reparent_with_the_old_client_loaded_never_edits_its_person(crm):
+    """A stale loaded relationship must not make the old parent's person look current."""
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+    with admin_factory() as db:
+        own_id = ClientService(db, ORDINARY).create(ClientCreateSchema(name="Rep Co"))
+        db.commit()
+        project = db.get(Project, project_id)
+        assert project.client.id == client_id and project.primary_contact.id == jane_id  # both loaded
+        ProjectService(db, ORDINARY).update(project_id, ProjectUpdateSchema(
+            client_id=own_id, primary_contact_name="Jane Doe", primary_contact_title="Site lead"))
+        db.commit()
+    with admin_factory() as db:
+        jane = db.get(Contact, jane_id)
+        assert (jane.client_id, jane.title) == (client_id, None)
+        [moved] = people(db, client_id=own_id)
+        assert (moved.display_name, moved.title) == ("Jane Doe", "Site lead")
+        assert db.get(Project, project_id).primary_contact_id == moved.id
+
+
+def test_project_only_rep_entering_a_new_person_does_not_add_it_to_the_client(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        client_id, project_id, jane_id = _client_with_jane(db)
+        db.get(Project, project_id).primary_contact = None
+        db.commit()
+    with admin_factory() as db:
+        ProjectService(db, ORDINARY).update(project_id, ProjectUpdateSchema(primary_contact_name="Lee Newman"))
+        db.commit()
+    with admin_factory() as db:
+        assert [c.id for c in people(db, client_id=client_id)] == [jane_id]
+        [own] = people(db, project_id=project_id)
+        assert own.display_name == "Lee Newman" and db.get(Project, project_id).primary_contact_id == own.id
+
+
+def test_project_only_rep_cannot_change_the_leads_person(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        lead_id = LeadService(db, ADMIN).create(LeadCreateSchema(
+            name="Lead Co", contact_person="Sam Lead", email="sam@lead.example.com"))
+        project_id = ProjectService(db, ADMIN).create(ProjectCreateSchema(
+            project_name="Bid", lead_id=lead_id, primary_contact_name="Sam Lead"))["id"]
+        db.get(Project, project_id).assigned_to = ORDINARY.user_id
+        db.commit()
+        [sam] = people(db, lead_id=lead_id)
+        assert db.get(Project, project_id).primary_contact_id == sam.id
+        sam_id = sam.id
+    with admin_factory() as db:
+        # Case alone is a change, as the connector's review shows it.
+        ProjectService(db, ORDINARY).update(project_id, ProjectUpdateSchema(primary_contact_name="Sam LEAD"))
+        db.commit()
+    with admin_factory() as db:
+        assert db.get(Contact, sam_id).display_name == "Sam Lead"
+        [own] = people(db, project_id=project_id)
+        assert (own.display_name, own.email) == ("Sam LEAD", "sam@lead.example.com")
+
+
+def test_lead_conversion_keeps_the_project_linked_to_the_moved_person(crm):
+    _, admin_factory, _ = crm
+    with admin_factory() as db:
+        lead_id = LeadService(db, ADMIN).create(LeadCreateSchema(
+            name="Convert Co", contact_person="Ada Lovelace", email="ada@convert.example.com"))
+        project_id = ProjectService(db, ADMIN).create(ProjectCreateSchema(
+            project_name="Pilot", lead_id=lead_id, primary_contact_name="Ada Lovelace"))["id"]
+        db.commit()
+        [ada] = people(db, lead_id=lead_id)
+        ada_id = ada.id
+        assert db.get(Project, project_id).primary_contact_id == ada_id
+        client_id = ClientService(db, ADMIN).create(ClientCreateSchema(
+            name="Convert Co", contact_person="Ada Lovelace", source_lead_id=lead_id))
+        db.commit()
+    with admin_factory() as db:
+        project = db.get(Project, project_id)
+        assert (project.client_id, project.lead_id, project.primary_contact_id) == (client_id, None, ada_id)
+        assert db.get(Contact, ada_id).client_id == client_id
