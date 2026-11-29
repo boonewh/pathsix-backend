@@ -33,6 +33,31 @@ def my_clients_filter(principal: Principal):
     )
 
 
+def owned_by_rule(model, user_id: int):
+    """The "mine" rule of the web pages: assigned to the user, or unassigned
+    and entered by them."""
+    return or_(
+        model.assigned_to == user_id,
+        and_(model.assigned_to.is_(None), model.created_by == user_id),
+    )
+
+
+def clients_owned_by_filter(tenant_id: int, user_id: int):
+    """Live clients on one user's own Clients page (see my_clients_filter).
+    Reports use it to attribute coverage to a rep."""
+    from app.models import Client
+
+    return and_(Client.tenant_id == tenant_id, Client.deleted_at.is_(None), owned_by_rule(Client, user_id))
+
+
+def leads_owned_by_filter(tenant_id: int, user_id: int):
+    """Live leads on one user's own Leads page (the same rule as clients).
+    Reports use it to attribute pipeline to a rep."""
+    from app.models import Lead
+
+    return and_(Lead.tenant_id == tenant_id, Lead.deleted_at.is_(None), owned_by_rule(Lead, user_id))
+
+
 def my_projects_filter(principal: Principal):
     """The web Projects page, for every role, admins included: projects
     assigned to the user; unassigned projects whose client or lead is on the

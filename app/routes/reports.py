@@ -1,21 +1,24 @@
-"""HTTP adapters for tenant-bound admin reports.
+"""HTTP adapters for tenant-bound reports: admin reports, and My reports (/my/...)
+for any signed-in user, who sees their own numbers (admins may pass user_id).
 
 Every report accepts an optional `tz` (IANA time zone, e.g. America/Chicago);
 date ranges are whole days in that zone, both ends included. Default: UTC.
 """
 from quart import Blueprint, jsonify, request
 from app.database import SessionLocal
+from app.services.my_reports import MyReportService
 from app.services.reports import ReportService
 from app.utils.auth_utils import requires_auth
 
 reports_bp = Blueprint("reports", __name__, url_prefix="/api/reports")
 
 
-def _respond(operation, timezone_name=None):
+def _respond(operation, timezone_name=None, service_class=ReportService, **service_options):
     with SessionLocal() as session:
         try:
-            service = ReportService(session, request.principal,
-                                    timezone_name if timezone_name is not None else request.args.get("tz"))
+            service = service_class(session, request.principal,
+                                    timezone_name if timezone_name is not None else request.args.get("tz"),
+                                    **service_options)
             return jsonify(operation(service))
         except PermissionError as exc:
             return jsonify({"error": str(exc)}), 403
@@ -168,3 +171,35 @@ async def converted_leads_report():
         start_date=request.args.get('start_date'),
         end_date=request.args.get('end_date'),
     ))
+
+
+# ---- My reports: any signed-in user; the server sets the subject ----------------
+
+def _my(operation):
+    return _respond(operation, service_class=MyReportService, user_id=request.args.get("user_id"))
+
+
+@reports_bp.route("/my/activity", methods=["GET"])
+@requires_auth()
+async def my_activity_report():
+    return _my(lambda service: service.activity(
+        start_date=request.args.get("start_date"),
+        end_date=request.args.get("end_date"),
+        page=int(request.args.get("page", 1)),
+    ))
+
+
+@reports_bp.route("/my/pipeline", methods=["GET"])
+@requires_auth()
+async def my_pipeline_report():
+    return _my(lambda service: service.pipeline(
+        start_date=request.args.get("start_date"),
+        end_date=request.args.get("end_date"),
+        stale_days=int(request.args.get("stale_days", 14)),
+    ))
+
+
+@reports_bp.route("/my/coverage", methods=["GET"])
+@requires_auth()
+async def my_coverage_report():
+    return _my(lambda service: service.coverage())
