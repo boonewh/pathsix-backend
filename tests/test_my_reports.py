@@ -160,12 +160,43 @@ def test_stage_moves_and_conversions_are_counted(june):
     ]
     assert report["leads_lost"] == 1
     assert report["leads_converted"] == 1
-    assert report["projects_won"] == {"count": 1, "annualized_value": 1200.0}
-    assert report["projects_lost"] == {"count": 1, "annualized_value": 500.0}
-    assert report["projects_cancelled"] == {"count": 1, "annualized_value": 300.0}
+    assert report["projects_won"] == {"count": 1, "valued_count": 1, "annualized_value": 1200.0}
+    assert report["projects_lost"] == {"count": 1, "valued_count": 1, "annualized_value": 500.0}
+    assert report["projects_cancelled"] == {"count": 1, "valued_count": 1, "annualized_value": 300.0}
     other = get(call, f"/api/reports/my/activity?{JUNE}&tz={CHICAGO}", user=5)
     assert other["counts"]["total"] == 3 and other["leads_lost"] == 1 and other["leads_converted"] == 1
     assert other["follow_ups"]["completed_on_time"] == 1 and other["projects_won"]["count"] == 0
+
+
+def test_a_reassigned_projects_value_is_not_shown_to_its_former_owner(clean):
+    call, factory = clean
+    with factory() as db:
+        db.add(Project(id=25, tenant_id=1, created_by=4, assigned_to=4, project_name="Handed-over win",
+                       project_status="completed", project_worth=100, value_type="one_time",
+                       created_at=datetime(2026, 1, 5, 12)))
+        db.add(change(4, "project", 25, datetime(2026, 6, 15, 15), "project_status", "active", "completed"))
+        db.commit()
+    with factory() as db:
+        project = db.get(Project, 25)
+        project.assigned_to, project.project_worth, project.value_type = 5, 400, "monthly"
+        db.commit()
+    four = get(call, f"/api/reports/my/activity?{JUNE}&tz={CHICAGO}")
+    assert four["projects_won"] == {"count": 1, "valued_count": 0, "annualized_value": 0}
+    five = get(call, f"/api/reports/my/activity?{JUNE}&tz={CHICAGO}", user=5)
+    assert five["projects_won"] == {"count": 0, "valued_count": 0, "annualized_value": 0}
+
+
+def test_a_cleared_status_does_not_break_stage_moves(clean):
+    call, factory = clean
+    with factory() as db:
+        db.add_all([change(4, "lead", 10, datetime(2026, 6, 13, 15), "lead_status", "open", None),
+                    change(4, "lead", 11, datetime(2026, 6, 14, 15), "lead_status", "open", "qualified")])
+        db.commit()
+    report = get(call, f"/api/reports/my/activity?{JUNE}&tz={CHICAGO}")
+    assert report["stage_moves"] == [
+        {"field": "lead_status", "from": "open", "to": "qualified", "count": 1},
+        {"field": "lead_status", "from": "open", "to": None, "count": 1},
+    ]
 
 
 def test_timeline_days_add_up_to_the_event_total(june):
@@ -217,11 +248,23 @@ def pipeline(clean):
             Project(id=34, tenant_id=1, created_by=4, assigned_to=4, project_name="Trashed job",
                     project_status="active", project_worth=777, created_at=now - timedelta(days=200),
                     deleted_at=now),
+            Project(id=35, tenant_id=1, created_by=4, assigned_to=4, project_name="Cancelled this week",
+                    project_status="cancelled", project_worth=50, created_at=now - timedelta(days=60)),
+            # Converted but not trashed, converted before this week: not open, not a win this week.
+            Lead(id=46, tenant_id=1, created_by=4, assigned_to=4, name="Converted, not trashed",
+                 lead_status="open", created_at=now - timedelta(days=60)),
+            # Already won before the range; converted this week: a win this week.
+            Lead(id=48, tenant_id=1, created_by=4, assigned_to=4, name="Won earlier, converted now",
+                 lead_status="won", created_at=now - timedelta(days=60), deleted_at=now),
         ])
         db.flush()
         db.add_all([
             Client(id=45, tenant_id=1, created_by=4, name="From converted lead", source_lead_id=44,
                    converted_on=now - timedelta(days=1)),
+            Client(id=47, tenant_id=1, created_by=4, name="From lead 46", source_lead_id=46,
+                   created_at=now - timedelta(days=20)),
+            Client(id=49, tenant_id=1, created_by=4, name="From lead 48", source_lead_id=48,
+                   converted_on=now - timedelta(days=2)),
             Interaction(id=100, tenant_id=1, lead_id=40, summary="Twenty days ago",
                         contact_date=midnight - timedelta(days=20) + timedelta(hours=10)),
             Interaction(id=101, tenant_id=1, lead_id=41, summary="Two days ago",
@@ -235,6 +278,7 @@ def pipeline(clean):
             change(4, "lead", 44, now - timedelta(minutes=130), "lead_status", "open", "won"),
             change(4, "project", 34, now - timedelta(minutes=120), "project_status", "active", "lost"),
             change(4, "lead", 40, now - timedelta(minutes=110), "lead_status", None, "open"),
+            change(4, "project", 35, now - timedelta(minutes=100), "project_status", "active", "cancelled"),
         ])
         db.commit()
     with factory() as db:
@@ -253,6 +297,8 @@ def test_reassigned_record_moves_to_the_new_owner_and_credit_stays(pipeline):
     assert five["open_leads_by_stage"] == [{"status": "open", "count": 0}, {"status": "qualified", "count": 1},
                                            {"status": "proposal", "count": 0}]
     assert ("lead", 30) not in {(item["type"], item["id"]) for item in four["stale"]}
+    # Lead 46 is open and live but converted: neither open nor stale.
+    assert ("lead", 46) not in {(item["type"], item["id"]) for item in four["stale"]}
     assert ("lead", 30) in {(item["type"], item["id"]) for item in five["stale"]}
     assert (five["movement"]["forward"], five["movement"]["back"], five["movement"]["won"]) == (1, 0, 0)
     # Rep 4 keeps the activity credit for creating the lead.
@@ -271,11 +317,14 @@ def test_open_projects_are_annualized_and_movement_is_classified(pipeline):
         {"status": "pending", "count": 1, "annualized_value": 250.0},
     ]
     movement = report["movement"]
-    assert (movement["forward"], movement["back"], movement["won"], movement["lost"]) == (1, 1, 3, 0)
+    # Won: project 33 completed, lead 44 and lead 48 converted this week. Lead 43 was only
+    # marked won; lead 46 was converted before the week. Lost: live project 35 cancelled
+    # (trashed project 34 is not counted).
+    assert (movement["forward"], movement["back"], movement["won"], movement["lost"]) == (1, 1, 3, 1)
     assert [(i["record_type"], i["record_id"], i["direction"]) for i in movement["items"]] == [
-        ("lead", 44, "won"), ("project", 33, "won"), ("lead", 43, "won"),
-        ("lead", 40, "back"), ("project", 31, "forward")]
-    back = movement["items"][3]
+        ("project", 35, "lost"), ("lead", 44, "converted"), ("project", 33, "won"),
+        ("lead", 43, "marked_won"), ("lead", 40, "back"), ("project", 31, "forward")]
+    back = movement["items"][4]
     assert (back["from"], back["to"], back["actor_email"]) == ("qualified", "open", "rep5@example.test")
     assert all(item["occurred_at"].endswith("Z") for item in movement["items"])
 

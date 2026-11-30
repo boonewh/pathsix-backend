@@ -184,15 +184,20 @@ class MyReportService(TenantService):
                 status = _project_key(row.new_value)
                 if status in outcome_projects:
                     outcome_projects[status].add(row.entity_id)
+        # Every outcome counts, but money is shown only for projects the subject
+        # still owns: a reassigned project's current worth belongs to its new owner.
         project_ids = set().union(*outcome_projects.values())
         values = {}
         if project_ids:
             values = {row.id: _annualize(row.project_worth, row.value_type) for row in self._query(
-                Project.id, Project.project_worth, Project.value_type).filter(Project.id.in_(sorted(project_ids)))}
+                Project.id, Project.project_worth, Project.value_type).filter(
+                Project.id.in_(sorted(project_ids)), self._my_live_projects())}
 
         def outcome(status):
             ids = outcome_projects[status]
-            return {"count": len(ids), "annualized_value": round(sum(values.get(i, 0.0) for i in ids), 2)}
+            valued = [i for i in ids if i in values]
+            return {"count": len(ids), "valued_count": len(valued),
+                    "annualized_value": round(sum(values[i] for i in valued), 2)}
 
         conversion_date = func.coalesce(Client.converted_on, Client.created_at)
         leads_converted = self._query(func.count(Client.id)).filter(
@@ -217,7 +222,8 @@ class MyReportService(TenantService):
             "interactions_by_type": by_type,
             "follow_ups": follow_ups,
             "stage_moves": [{"field": f, "from": old, "to": new, "count": n}
-                            for (f, old, new), n in sorted(moves.items())],
+                            for (f, old, new), n in sorted(moves.items(), key=lambda item: tuple(
+                                (value is None, value or "") for value in item[0]))],
             "leads_lost": leads_lost,
             "leads_converted": leads_converted,
             "projects_won": outcome("completed"),
@@ -311,10 +317,27 @@ class MyReportService(TenantService):
                                           ActivityLog.entity_id.in_(my_projects))))
         emails = {u.id: u.email for u in self._query(User.id, User.email).filter(
             User.id.in_(sorted({row.user_id for row in rows})))} if rows else {}
-        movement = {"forward": 0, "back": 0, "won": 0, "lost": 0}
+        # A lead is won when it is converted (a client was made from it), in the
+        # period of its conversion date; a status of "won" alone is not a win.
+        # Conversion also writes a lead_status -> won row, so those rows are listed
+        # ("converted" or "marked_won") but never counted.
+        conversion_date = select(func.min(func.coalesce(Client.converted_on, Client.created_at))).where(
+            Client.tenant_id == tenant_id, Client.source_lead_id == Lead.id).scalar_subquery()
+        leads_won = self._query(func.count(Lead.id)).filter(
+            Lead.tenant_id == tenant_id, owned_by_rule(Lead, subject), self._converted(),
+            *selected.instant(conversion_date)).scalar()
+        won_rows = sorted({row.entity_id for row in rows if row.change_field == "lead_status"
+                           and _norm(row.new_value) == "won"})
+        converted_ids = set()
+        if won_rows:
+            converted_ids = {row.id for row in self._query(Lead.id).filter(
+                Lead.tenant_id == tenant_id, Lead.id.in_(won_rows), self._converted())}
+        movement = {"forward": 0, "back": 0, "won": leads_won, "lost": 0}
         moves = []
         for row in rows:
             direction = self._direction(row.change_field, row.old_value, row.new_value)
+            if row.change_field == "lead_status" and direction == "won":
+                direction = "converted" if row.entity_id in converted_ids else "marked_won"
             if direction in movement:
                 movement[direction] += 1
             if len(moves) < MOVEMENT_LIST_LIMIT:
