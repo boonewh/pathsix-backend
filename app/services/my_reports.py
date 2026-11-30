@@ -340,18 +340,13 @@ class MyReportService(TenantService):
             User.id.in_(sorted(actors)))} if actors else {}
 
         movement = {"forward": 0, "back": 0, "won": len(conversions), "lost": 0}
-        entries, prior_status = [], {}
+        entries = []
         for row in rows:
             direction = self._direction(row.change_field, row.old_value, row.new_value)
             if row.change_field == "lead_status" and direction == "won":
-                conversion = conversions.get(row.entity_id)
-                if (conversion is not None and row.user_id == conversion[2]
-                        and abs((row.timestamp - conversion[0]).total_seconds()) <= 5):
-                    # The status row written by the conversion itself (same lead, same actor,
-                    # within seconds): listed once, as the conversion.
-                    prior_status[row.entity_id] = row.old_value
-                    continue
-                direction = "marked_won"  # listed, never counted
+                # Listed, never counted: only a conversion is a lead win. A conversion
+                # also writes this row, so a converted lead shows both lines.
+                direction = "marked_won"
             if direction in movement:
                 movement[direction] += 1
             entries.append(((row.timestamp, 0, row.id), {
@@ -361,7 +356,7 @@ class MyReportService(TenantService):
         for lead_id, (at, client_id, created_by) in conversions.items():
             entries.append(((at, 1, client_id), {
                 "record_type": "lead", "record_id": lead_id, "record_name": lead_names.get(lead_id),
-                "from": prior_status.get(lead_id), "to": "converted", "direction": "converted",
+                "from": None, "to": "converted", "direction": "converted",
                 "actor_email": emails.get(created_by), "occurred_at": _instant_iso(at)}))
         entries.sort(key=lambda entry: entry[0], reverse=True)
         moves = [item for _, item in entries[:MOVEMENT_LIST_LIMIT]]

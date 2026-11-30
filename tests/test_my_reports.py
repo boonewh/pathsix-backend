@@ -262,7 +262,7 @@ def pipeline(clean):
         ])
         db.flush()
         db.add_all([
-            # Converted at the moment of the lead's open -> won row (as conversion writes it).
+            # Converted at the moment of the lead's open -> won row (as conversion writes both).
             Client(id=45, tenant_id=1, created_by=4, name="From converted lead", source_lead_id=44,
                    converted_on=now - timedelta(minutes=130)),
             Client(id=53, tenant_id=1, created_by=4, name="From lead 52", source_lead_id=52,
@@ -330,21 +330,22 @@ def test_open_projects_are_annualized_and_movement_is_classified(pipeline):
     assert (movement["forward"], movement["back"], movement["won"], movement["lost"]) == (1, 1, 3, 1)
     assert [(i["record_type"], i["record_id"], i["direction"]) for i in movement["items"]] == [
         ("lead", 52, "marked_won"), ("project", 35, "lost"), ("lead", 44, "converted"),
-        ("project", 33, "won"), ("lead", 43, "marked_won"), ("lead", 40, "back"),
-        ("project", 31, "forward"), ("lead", 48, "converted")]
-    # Lead 44's own open -> won row is folded into its conversion line.
-    converted = movement["items"][2]
+        ("lead", 44, "marked_won"), ("project", 33, "won"), ("lead", 43, "marked_won"),
+        ("lead", 40, "back"), ("project", 31, "forward"), ("lead", 48, "converted")]
+    # A conversion is listed as converted and also shows its own open -> won row.
+    converted, marked = movement["items"][2], movement["items"][3]
     assert (converted["record_name"], converted["from"], converted["to"], converted["actor_email"]) == (
-        "Converted lead", "open", "converted", "rep4@example.test")
-    earlier = movement["items"][7]
+        "Converted lead", None, "converted", "rep4@example.test")
+    assert (marked["from"], marked["to"], marked["actor_email"]) == ("open", "won", "rep4@example.test")
+    earlier = movement["items"][8]
     assert (earlier["record_name"], earlier["from"], earlier["to"]) == (
         "Won earlier, converted now", None, "converted")
-    back = movement["items"][5]
+    back = movement["items"][6]
     assert (back["from"], back["to"], back["actor_email"]) == ("qualified", "open", "rep5@example.test")
     assert all(item["occurred_at"].endswith("Z") for item in movement["items"])
 
 
-def test_a_won_row_by_someone_else_is_not_folded_into_the_conversion(pipeline):
+def test_a_won_row_and_a_conversion_by_different_users_are_both_listed(pipeline):
     call, factory, week = pipeline
     converted_at = datetime.utcnow() - timedelta(minutes=80)
     with factory() as db:
