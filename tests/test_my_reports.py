@@ -344,6 +344,26 @@ def test_open_projects_are_annualized_and_movement_is_classified(pipeline):
     assert all(item["occurred_at"].endswith("Z") for item in movement["items"])
 
 
+def test_a_won_row_by_someone_else_is_not_folded_into_the_conversion(pipeline):
+    call, factory, week = pipeline
+    converted_at = datetime.utcnow() - timedelta(minutes=80)
+    with factory() as db:
+        db.add(Lead(id=54, tenant_id=1, created_by=4, assigned_to=4, name="Marked by rep, converted by admin",
+                    lead_status="won", created_at=converted_at - timedelta(days=30), deleted_at=converted_at))
+        db.flush()
+        db.add_all([
+            change(4, "lead", 54, converted_at - timedelta(seconds=3), "lead_status", "open", "won"),
+            Client(id=55, tenant_id=1, created_by=1, name="From lead 54", source_lead_id=54,
+                   converted_on=converted_at),
+        ])
+        db.commit()
+    movement = get(call, f"/api/reports/my/pipeline?{week}&tz={CHICAGO}")["movement"]
+    assert movement["won"] == 4  # the fixture's three, plus lead 54 once
+    mine = [item for item in movement["items"] if item["record_id"] == 54 and item["record_type"] == "lead"]
+    assert [(i["direction"], i["from"], i["actor_email"]) for i in mine] == [
+        ("converted", None, "a@example.test"), ("marked_won", "open", "rep4@example.test")]
+
+
 def test_stale_threshold_defaults_to_14_and_is_adjustable(pipeline):
     call, _, week = pipeline
     report = get(call, f"/api/reports/my/pipeline?{week}&tz={CHICAGO}")

@@ -345,8 +345,10 @@ class MyReportService(TenantService):
             direction = self._direction(row.change_field, row.old_value, row.new_value)
             if row.change_field == "lead_status" and direction == "won":
                 conversion = conversions.get(row.entity_id)
-                if conversion is not None and abs((row.timestamp - conversion[0]).total_seconds()) <= 5:
-                    # The status row written by the conversion itself: listed once, as the conversion.
+                if (conversion is not None and row.user_id == conversion[2]
+                        and abs((row.timestamp - conversion[0]).total_seconds()) <= 5):
+                    # The status row written by the conversion itself (same lead, same actor,
+                    # within seconds): listed once, as the conversion.
                     prior_status[row.entity_id] = row.old_value
                     continue
                 direction = "marked_won"  # listed, never counted
