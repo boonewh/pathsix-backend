@@ -315,36 +315,54 @@ class MyReportService(TenantService):
                                      and_(ActivityLog.change_field == "project_status",
                                           ActivityLog.entity_type == "project",
                                           ActivityLog.entity_id.in_(my_projects))))
-        emails = {u.id: u.email for u in self._query(User.id, User.email).filter(
-            User.id.in_(sorted({row.user_id for row in rows})))} if rows else {}
         # A lead is won when it is converted (a client was made from it), in the
-        # period of its conversion date; a status of "won" alone is not a win.
-        # Conversion also writes a lead_status -> won row, so those rows are listed
-        # ("converted" or "marked_won") but never counted.
-        conversion_date = select(func.min(func.coalesce(Client.converted_on, Client.created_at))).where(
-            Client.tenant_id == tenant_id, Client.source_lead_id == Lead.id).scalar_subquery()
-        leads_won = self._query(func.count(Lead.id)).filter(
-            Lead.tenant_id == tenant_id, owned_by_rule(Lead, subject), self._converted(),
-            *selected.instant(conversion_date)).scalar()
-        won_rows = sorted({row.entity_id for row in rows if row.change_field == "lead_status"
-                           and _norm(row.new_value) == "won"})
-        converted_ids = set()
-        if won_rows:
-            converted_ids = {row.id for row in self._query(Lead.id).filter(
-                Lead.tenant_id == tenant_id, Lead.id.in_(won_rows), self._converted())}
-        movement = {"forward": 0, "back": 0, "won": leads_won, "lost": 0}
-        moves = []
+        # period of its conversion date (the first client's coalesce(converted_on,
+        # created_at)); a status of "won" alone is not a win. The total and the
+        # listed conversions come from the same records.
+        first_clients = {}
+        for client in self.session.query(
+                Client.id, Client.source_lead_id, Client.converted_on, Client.created_at, Client.created_by).filter(
+                Client.tenant_id == tenant_id, Client.source_lead_id.in_(select(Lead.id).where(
+                    Lead.tenant_id == tenant_id, owned_by_rule(Lead, subject)))):
+            at = client.converted_on or client.created_at
+            if at is None:
+                continue
+            current = first_clients.get(client.source_lead_id)
+            if current is None or (at, client.id) < (current[0], current[1]):
+                first_clients[client.source_lead_id] = (at, client.id, client.created_by)
+        conversions = {lead_id: value for lead_id, value in first_clients.items()
+                       if (selected.start is None or value[0] >= selected.utc_start)
+                       and (selected.end is None or value[0] < selected.utc_end)}
+        lead_names = dict(self._query(Lead.id, Lead.name).filter(
+            Lead.tenant_id == tenant_id, Lead.id.in_(sorted(conversions)))) if conversions else {}
+        actors = {row.user_id for row in rows} | {value[2] for value in conversions.values()}
+        emails = {u.id: u.email for u in self._query(User.id, User.email).filter(
+            User.id.in_(sorted(actors)))} if actors else {}
+
+        movement = {"forward": 0, "back": 0, "won": len(conversions), "lost": 0}
+        entries, prior_status = [], {}
         for row in rows:
             direction = self._direction(row.change_field, row.old_value, row.new_value)
             if row.change_field == "lead_status" and direction == "won":
-                direction = "converted" if row.entity_id in converted_ids else "marked_won"
+                conversion = conversions.get(row.entity_id)
+                if conversion is not None and abs((row.timestamp - conversion[0]).total_seconds()) <= 5:
+                    # The status row written by the conversion itself: listed once, as the conversion.
+                    prior_status[row.entity_id] = row.old_value
+                    continue
+                direction = "marked_won"  # listed, never counted
             if direction in movement:
                 movement[direction] += 1
-            if len(moves) < MOVEMENT_LIST_LIMIT:
-                moves.append({"record_type": row.entity_type, "record_id": row.entity_id,
-                              "record_name": row.description, "from": row.old_value, "to": row.new_value,
-                              "direction": direction, "actor_email": emails.get(row.user_id),
-                              "occurred_at": _instant_iso(row.timestamp)})
+            entries.append(((row.timestamp, 0, row.id), {
+                "record_type": row.entity_type, "record_id": row.entity_id, "record_name": row.description,
+                "from": row.old_value, "to": row.new_value, "direction": direction,
+                "actor_email": emails.get(row.user_id), "occurred_at": _instant_iso(row.timestamp)}))
+        for lead_id, (at, client_id, created_by) in conversions.items():
+            entries.append(((at, 1, client_id), {
+                "record_type": "lead", "record_id": lead_id, "record_name": lead_names.get(lead_id),
+                "from": prior_status.get(lead_id), "to": "converted", "direction": "converted",
+                "actor_email": emails.get(created_by), "occurred_at": _instant_iso(at)}))
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        moves = [item for _, item in entries[:MOVEMENT_LIST_LIMIT]]
 
         due_items, overdue_items = self._follow_ups(today_start)
         return {

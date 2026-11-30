@@ -256,11 +256,17 @@ def pipeline(clean):
             # Already won before the range; converted this week: a win this week.
             Lead(id=48, tenant_id=1, created_by=4, assigned_to=4, name="Won earlier, converted now",
                  lead_status="won", created_at=now - timedelta(days=60), deleted_at=now),
+            # Marked won this week, but converted before the week: listed as marked won, not a win.
+            Lead(id=52, tenant_id=1, created_by=4, assigned_to=4, name="Marked won, converted earlier",
+                 lead_status="won", created_at=now - timedelta(days=60), deleted_at=now),
         ])
         db.flush()
         db.add_all([
+            # Converted at the moment of the lead's open -> won row (as conversion writes it).
             Client(id=45, tenant_id=1, created_by=4, name="From converted lead", source_lead_id=44,
-                   converted_on=now - timedelta(days=1)),
+                   converted_on=now - timedelta(minutes=130)),
+            Client(id=53, tenant_id=1, created_by=4, name="From lead 52", source_lead_id=52,
+                   converted_on=now - timedelta(days=20)),
             Client(id=47, tenant_id=1, created_by=4, name="From lead 46", source_lead_id=46,
                    created_at=now - timedelta(days=20)),
             Client(id=49, tenant_id=1, created_by=4, name="From lead 48", source_lead_id=48,
@@ -279,6 +285,7 @@ def pipeline(clean):
             change(4, "project", 34, now - timedelta(minutes=120), "project_status", "active", "lost"),
             change(4, "lead", 40, now - timedelta(minutes=110), "lead_status", None, "open"),
             change(4, "project", 35, now - timedelta(minutes=100), "project_status", "active", "cancelled"),
+            change(4, "lead", 52, now - timedelta(minutes=90), "lead_status", "open", "won"),
         ])
         db.commit()
     with factory() as db:
@@ -317,14 +324,22 @@ def test_open_projects_are_annualized_and_movement_is_classified(pipeline):
         {"status": "pending", "count": 1, "annualized_value": 250.0},
     ]
     movement = report["movement"]
-    # Won: project 33 completed, lead 44 and lead 48 converted this week. Lead 43 was only
-    # marked won; lead 46 was converted before the week. Lost: live project 35 cancelled
-    # (trashed project 34 is not counted).
+    # Won: project 33 completed, lead 44 and lead 48 converted this week. Leads 43 and 52 were
+    # only marked won this week (52 was converted before it); lead 46 was converted before the
+    # week. Lost: live project 35 cancelled (trashed project 34 is not counted).
     assert (movement["forward"], movement["back"], movement["won"], movement["lost"]) == (1, 1, 3, 1)
     assert [(i["record_type"], i["record_id"], i["direction"]) for i in movement["items"]] == [
-        ("project", 35, "lost"), ("lead", 44, "converted"), ("project", 33, "won"),
-        ("lead", 43, "marked_won"), ("lead", 40, "back"), ("project", 31, "forward")]
-    back = movement["items"][4]
+        ("lead", 52, "marked_won"), ("project", 35, "lost"), ("lead", 44, "converted"),
+        ("project", 33, "won"), ("lead", 43, "marked_won"), ("lead", 40, "back"),
+        ("project", 31, "forward"), ("lead", 48, "converted")]
+    # Lead 44's own open -> won row is folded into its conversion line.
+    converted = movement["items"][2]
+    assert (converted["record_name"], converted["from"], converted["to"], converted["actor_email"]) == (
+        "Converted lead", "open", "converted", "rep4@example.test")
+    earlier = movement["items"][7]
+    assert (earlier["record_name"], earlier["from"], earlier["to"]) == (
+        "Won earlier, converted now", None, "converted")
+    back = movement["items"][5]
     assert (back["from"], back["to"], back["actor_email"]) == ("qualified", "open", "rep5@example.test")
     assert all(item["occurred_at"].endswith("Z") for item in movement["items"])
 
