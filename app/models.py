@@ -816,11 +816,90 @@ from sqlalchemy import event as _event, or_ as _or
 from sqlalchemy.orm import Session as _Session
 
 
+def _may_write_parent_people(session, project):
+    """Whether the acting principal may change the people of the project's client or lead.
+
+    Access to the project alone (a rep assigned only to the project) does not
+    reach its parent's contacts. Writes without a principal (scripts and
+    migrations) are trusted, as everywhere else.
+    """
+    principal = session.info.get('principal')
+    if principal is None or principal.is_admin:
+        return True
+    from app.services.access import owned_record_filter
+    model, parent_id = (Client, project.client_id) if project.client_id is not None else (Lead, project.lead_id)
+    with session.no_autoflush:
+        return session.query(model.id).filter(
+            model.id == parent_id, owned_record_filter(model, principal)).first() is not None
+
+
+def _project_owns(contact, project):
+    return contact.project is project or (contact.project_id is not None and contact.project_id == project.id)
+
+
+def _effective_id(obj, key, relation):
+    """The foreign key in effect: a key set in this flush wins over a loaded relationship,
+    which may still point at the old parent; an unflushed relationship counts otherwise."""
+    from sqlalchemy import inspect as _inspect
+    value = getattr(obj, key)
+    if value is not None or _inspect(obj).attrs[key].history.has_changes():
+        return value
+    parent = obj.__dict__.get(relation)
+    return parent.id if parent is not None else None
+
+
+def _belongs_to_project(contact, project):
+    """Whether the contact is the project's own person or one of its current parent's.
+
+    Compared by foreign keys only, so a reparented project never keeps (or edits)
+    the old parent's person through a stale loaded relationship.
+    """
+    if _project_owns(contact, project):
+        return True
+    client_id = _effective_id(project, 'client_id', 'client')
+    lead_id = _effective_id(project, 'lead_id', 'lead')
+    contact_client = _effective_id(contact, 'client_id', 'client')
+    if contact_client is not None:
+        return lead_id is None and contact_client == client_id
+    contact_lead = _effective_id(contact, 'lead_id', 'lead')
+    if contact_lead is not None:
+        return client_id is None and contact_lead == lead_id
+    return False
+
+
+def _own_project_contact(session, project):
+    """The project's own primary person, created when it has none."""
+    contact = next((c for c in project.contacts if c.is_primary and c not in session.deleted), None)
+    if contact is None:
+        contact = Contact(tenant_id=project.tenant_id, is_primary=True)
+        contact.project = project
+        session.add(contact)
+    return contact
+
+
 def _link_project_contact(session, project):
     changes = project.__dict__.pop('_contact_changes')
     contact = project.primary_contact
     values = {field: _contact_value(contact, column) for field, column in PROJECT_CONTACT_COLUMNS.items()}
     values.update(changes)
+    if contact is not None and not _belongs_to_project(contact, project):
+        # Reparented: the old parent's person is no longer this project's to
+        # show or edit. Only details sent with this save are linked afresh below
+        # (a lead conversion moves the person itself, so it never gets here).
+        project.primary_contact = contact = None
+        values = {field: changes.get(field) for field in PROJECT_CONTACT_COLUMNS}
+    has_parent = project.client_id is not None or project.lead_id is not None
+    if (contact is not None and not _project_owns(contact, project)
+            and not _may_write_parent_people(session, project)):
+        if all(_same_value(_contact_value(contact, PROJECT_CONTACT_COLUMNS[f]), v) for f, v in changes.items()):
+            return  # A save that repeats the shown details changes nobody.
+        # The parent's person belongs to its owner; this project gets its own copy.
+        project.primary_contact = contact = None
+        changes = {field: value for field, value in values.items() if value is not None}
+        has_parent = False
+    elif contact is None and has_parent and not _may_write_parent_people(session, project):
+        # Neither match against nor add to people this caller may not change.
+        has_parent = False
     content = [values[f] for f in ('primary_contact_name', 'primary_contact_title',
                                    'primary_contact_email', 'primary_contact_phone')]
     if not any(content):
@@ -833,12 +912,12 @@ def _link_project_contact(session, project):
         for field, value in changes.items():
             _set_contact_value(contact, PROJECT_CONTACT_COLUMNS[field], value)
         return
-    if project.client_id is not None:
-        owner = {'client_id': project.client_id}
-    elif project.lead_id is not None:
-        owner = {'lead_id': project.lead_id}
-    else:
+    if not has_parent:
         owner = None
+    elif project.client_id is not None:
+        owner = {'client_id': project.client_id}
+    else:
+        owner = {'lead_id': project.lead_id}
     if owner is not None:
         key, owner_id = next(iter(owner.items()))
         email = (values['primary_contact_email'] or '').strip().lower()
@@ -856,18 +935,31 @@ def _link_project_contact(session, project):
             return
         contact = Contact(tenant_id=project.tenant_id, is_primary=False, **owner)
     else:
-        contact = Contact(tenant_id=project.tenant_id, is_primary=True)
-        contact.project = project
+        contact = _own_project_contact(session, project)
     for field, column in PROJECT_CONTACT_COLUMNS.items():
-        if values[field] is not None:
+        if values[field] is not None or _project_owns(contact, project):
             _set_contact_value(contact, column, values[field])
     session.add(contact)
     project.primary_contact = contact
 
 
+def _same_value(current, value):
+    # Exact, like the connector's review comparison: anything it shows as a change is one.
+    return current == value
+
+
+def _parent_changed(project):
+    from sqlalchemy import inspect as _inspect
+    attrs = _inspect(project).attrs
+    return attrs.client_id.history.has_changes() or attrs.lead_id.history.has_changes()
+
+
 @_event.listens_for(_Session, "before_flush")
 def resolve_contacts(session, flush_context, instances):
     for obj in list(session.new) + list(session.dirty):
+        if (isinstance(obj, Project) and '_contact_changes' not in obj.__dict__
+                and obj.primary_contact is not None and _parent_changed(obj)):
+            obj.__dict__['_contact_changes'] = {}
         if isinstance(obj, Project) and '_contact_changes' in obj.__dict__:
             _link_project_contact(session, obj)
     for obj in list(session.new) + list(session.dirty):
