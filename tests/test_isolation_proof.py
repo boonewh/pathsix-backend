@@ -323,3 +323,37 @@ def test_activity_change_rows_are_visible_only_to_their_company(rls_runtime):
             bind_principal(db, Principal(tenant, tenant, frozenset({'admin'})))
             seen = db.query(ActivityLog.tenant_id).filter(ActivityLog.change_field.isnot(None)).all()
             assert [row.tenant_id for row in seen] == [tenant]
+
+
+def test_my_reports_never_read_another_companys_user(crm, rls_runtime):
+    """R-3: a tenant-2 admin naming a tenant-1 user gets 400, and nothing of tenant 1 leaks."""
+    import json
+    from app.services.my_reports import MyReportService
+    call = crm[0]
+    runtime, admin, _ = rls_runtime
+    with admin() as db:
+        db.add_all([
+            ActivityLog(tenant_id=1, user_id=1, action=ActivityType.created, entity_type='lead', entity_id=1,
+                        timestamp=datetime(2026, 6, 10, 12), description='Private lead 1'),
+            ActivityLog(tenant_id=1, user_id=1, action=ActivityType.edited, entity_type='lead', entity_id=1,
+                        timestamp=datetime(2026, 6, 11, 12), description='Private lead 1',
+                        change_field='lead_status', old_value='open', new_value='qualified'),
+        ])
+        db.commit()
+    with runtime() as db:
+        with pytest.raises(ValueError):
+            MyReportService(db, B, None, user_id=1)
+    with runtime() as db:
+        service = MyReportService(db, B)
+        reports = [service.activity('2026-06-01', '2026-06-30'),
+                   service.pipeline('2026-06-01', '2026-06-30'), service.coverage()]
+    assert all(report['user_id'] == 2 for report in reports)
+    assert reports[0]['tracked_since'] is None and reports[0]['total'] == 0
+    assert reports[1]['tracked_since'] is None and reports[1]['movement']['items'] == []
+    dumped = json.dumps(reports)
+    for private in ('Private lead 1', 'Private client 1', 'Private project 1', 'a@example.test'):
+        assert private not in dumped
+    for path in ('/api/reports/my/activity?start_date=2026-06-01&end_date=2026-06-30&user_id=1',
+                 '/api/reports/my/pipeline?user_id=1', '/api/reports/my/coverage?user_id=1'):
+        status, raw = call('GET', path, user=2)
+        assert status == 400 and 'Private' not in raw, path

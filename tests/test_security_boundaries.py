@@ -232,6 +232,10 @@ def test_reports_and_imports_require_current_admin(crm):
             if '<' in path:
                 continue
             method = next(m for m in ('GET', 'POST', 'PUT', 'DELETE') if m in rule.methods)
+            if path.startswith('/api/reports/my/'):
+                # My reports (R-3) are for every signed-in user, scoped to themselves.
+                assert call(method, path, user=3)[0] != 403, path
+                continue
             assert call(method, path, {}, user=3)[0] == 403, path
 
 

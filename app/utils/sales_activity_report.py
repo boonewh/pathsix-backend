@@ -18,8 +18,10 @@ def date_bounds(start, end, zone=UTC):
     return selected.utc_start, selected.utc_end
 
 
-def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1, per_page=50, zone=UTC):
-    selected_range = selected_days(start, end, zone)
+def activity_events(tenant_id, selected_range, user_id=None):
+    """The activity event rows (one per source row) in the range, optionally for one
+    actor, as a subquery with source, event_id, user_id, occurred_at, action,
+    entity_type, entity_id and record_name."""
     logs = ActivityLog
     parts = [select(
         literal("log").label("source"), logs.id.label("event_id"), logs.user_id,
@@ -84,7 +86,12 @@ def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1,
         ))
     if user_id is not None:
         filters.append(events.c.user_id == user_id)
-    selected = select(events).where(*filters).subquery()
+    return select(events).where(*filters).subquery()
+
+
+def build_report(session, tenant_id, start=None, end=None, user_id=None, page=1, per_page=50, zone=UTC):
+    selected_range = selected_days(start, end, zone)
+    selected = activity_events(tenant_id, selected_range, user_id)
     def count(action, kind=None):
         condition = selected.c.action == action
         if kind:
